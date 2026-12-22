@@ -25,6 +25,8 @@ const adminApp =
 const adminAuth = getAdminAuth(adminApp);
 const adminDb = getAdminFirestore(adminApp, firebaseConfig.firestoreDatabaseId);
 
+const ALLOWED_REMOTE_MODES = new Set(['all', 'cccd_qr', 'cccd_full', 'nfc_remote']);
+
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
@@ -37,7 +39,6 @@ app.use((req, res, next) => {
   next();
 });
 
-// Simple per-IP sliding window rate limiter for public remote-session endpoints
 const rateBuckets = new Map();
 function checkRateLimit(key, maxRequests, windowMs) {
   const now = Date.now();
@@ -72,6 +73,15 @@ function cleanStr(val, maxLen) {
   return val.trim().slice(0, maxLen);
 }
 
+function normalizeAddress(input) {
+  return input
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/\s*,\s*/g, ', ')
+    .replace(/,+/g, ',')
+    .replace(/^,\s*|\s*,$/g, '');
+}
+
 async function requireAuth(req, res, next) {
   const header = req.headers.authorization || '';
   if (!header.startsWith('Bearer ')) {
@@ -95,7 +105,7 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
 });
 
-// Create a new remote CCCD collection session (authenticated owner)
+// Create a new remote collection session (authenticated owner)
 app.post('/api/sessions', requireAuth, async (req, res) => {
   try {
     const title = cleanStr(req.body?.title || 'Thu thập thông tin CCCD', 120) || 'Thu thập thông tin CCCD';
@@ -103,6 +113,9 @@ app.post('/api/sessions', requireAuth, async (req, res) => {
     const maxSubmissions = Number.isInteger(rawMax) ? Math.min(Math.max(rawMax, 1), 20) : 1;
     const rawHours = Number(req.body?.expiresInHours ?? 24);
     const expiresInHours = Number.isFinite(rawHours) ? Math.min(Math.max(rawHours, 1), 168) : 24;
+    const rawMode = cleanStr(req.body?.allowedMode || 'all', 32);
+    const allowedMode = ALLOWED_REMOTE_MODES.has(rawMode) ? rawMode : 'all';
+    const requireNote = Boolean(req.body?.requireNote);
 
     const sessionId = crypto.randomBytes(12).toString('hex');
     const submitToken = crypto.randomBytes(24).toString('base64url');
@@ -113,6 +126,8 @@ app.post('/api/sessions', requireAuth, async (req, res) => {
       ownerId: req.user.uid,
       title,
       status: 'open',
+      allowedMode,
+      requireNote,
       tokenHash,
       submissionCount: 0,
       maxSubmissions,
@@ -125,6 +140,8 @@ app.post('/api/sessions', requireAuth, async (req, res) => {
       submitToken,
       title,
       status: 'open',
+      allowedMode,
+      requireNote,
       submissionCount: 0,
       maxSubmissions,
       expiresAt: expiresAtDate.toISOString(),
@@ -162,7 +179,7 @@ app.patch('/api/sessions/:sessionId/close', requireAuth, async (req, res) => {
 // Public check for remote person opening a shared link (returns zero PII)
 app.get('/api/sessions/:sessionId/public', async (req, res) => {
   const ip = req.ip || 'unknown';
-  if (!checkRateLimit(`pub:${ip}`, 40, 60_000)) {
+  if (!checkRateLimit(`pub:${ip}`, 50, 60_000)) {
     return res.status(429).json({ error: 'Quá nhiều yêu cầu, vui lòng thử lại sau ít phút.' });
   }
   try {
@@ -190,6 +207,8 @@ app.get('/api/sessions/:sessionId/public', async (req, res) => {
       valid: effectiveStatus === 'open',
       title: session.title,
       status: effectiveStatus,
+      allowedMode: ALLOWED_REMOTE_MODES.has(session.allowedMode) ? session.allowedMode : 'all',
+      requireNote: Boolean(session.requireNote),
       remaining,
       expiresAt: expiresMs ? new Date(expiresMs).toISOString() : null,
     });
@@ -199,10 +218,11 @@ app.get('/api/sessions/:sessionId/public', async (req, res) => {
   }
 });
 
-// Remote person submits scanned CCCD/NFC info into the owner's scanRecords
+// Remote person or remote device submits CCCD/NFC info into the owner's scanRecords
+// Automatically applies the owner's server-side processing settings (normalization, prefix, dedup).
 app.post('/api/sessions/:sessionId/submit', async (req, res) => {
   const ip = req.ip || 'unknown';
-  if (!checkRateLimit(`sub:${ip}`, 15, 60_000)) {
+  if (!checkRateLimit(`sub:${ip}`, 20, 60_000)) {
     return res.status(429).json({ error: 'Bạn thao tác quá nhanh, vui lòng thử lại sau ít phút.' });
   }
   try {
@@ -213,16 +233,77 @@ app.post('/api/sessions/:sessionId/submit', async (req, res) => {
       return res.status(400).json({ error: 'Liên kết hoặc mã xác thực không hợp lệ.' });
     }
 
-    const cccdNumber = cleanStr(payload.cccdNumber, 32);
-    const fullName = cleanStr(payload.fullName, 160);
+    let cccdNumber = cleanStr(payload.cccdNumber, 32).replace(/\s+/g, '');
+    let fullName = cleanStr(payload.fullName, 160);
+    let address = cleanStr(payload.address, 350);
     const nfcUid = cleanStr(payload.nfcUid, 128);
     const rawContent = cleanStr(payload.rawContent, 4000);
+    let note = cleanStr(payload.note, 500);
 
     if (!cccdNumber && !fullName && !nfcUid && !rawContent) {
-      return res.status(400).json({ error: 'Vui lòng quét mã QR, tải ảnh CCCD hoặc nhập thông tin trước khi gửi.' });
+      return res.status(400).json({ error: 'Vui lòng quét mã QR, tải ảnh CCCD, chạm NFC hoặc nhập thông tin trước khi gửi.' });
     }
 
     const sessionRef = adminDb.collection('remoteSessions').doc(sessionId);
+    const preSnap = await sessionRef.get();
+    if (!preSnap.exists) {
+      return res.status(404).json({ error: 'Liên kết không tồn tại.' });
+    }
+    const preSession = preSnap.data();
+    if (!safeHexEqual(sha256Hex(token), preSession.tokenHash)) {
+      return res.status(403).json({ error: 'Mã bảo mật liên kết không hợp lệ.' });
+    }
+    if (preSession.requireNote && !note) {
+      return res.status(400).json({ error: 'Phiên này yêu cầu nhập ghi chú hoặc số điện thoại trước khi gửi.' });
+    }
+
+    // Load owner's processing settings if configured
+    let ownerSettings = null;
+    try {
+      const settingsSnap = await adminDb.collection('userSettings').doc(preSession.ownerId).get();
+      if (settingsSnap.exists) ownerSettings = settingsSnap.data();
+    } catch {
+      // fall back to default processing
+    }
+
+    const uppercaseName = ownerSettings ? Boolean(ownerSettings.uppercaseName) : true;
+    const shouldNormalizeAddress = ownerSettings ? Boolean(ownerSettings.normalizeAddress) : true;
+    const defaultNotePrefix = ownerSettings ? cleanStr(ownerSettings.defaultNotePrefix, 80) : '';
+    const deduplicateMode = ownerSettings?.deduplicateMode || 'warn';
+
+    if (fullName) {
+      fullName = fullName.replace(/\s+/g, ' ');
+      if (uppercaseName) fullName = fullName.toLocaleUpperCase('vi-VN');
+    }
+    if (address && shouldNormalizeAddress) {
+      address = normalizeAddress(address);
+    }
+    if (defaultNotePrefix && !note.startsWith(defaultNotePrefix)) {
+      note = note ? `${defaultNotePrefix} ${note}`.slice(0, 500) : defaultNotePrefix;
+    }
+
+    // Optional server-side deduplication if owner enabled 'skip'
+    if (deduplicateMode === 'skip' && (cccdNumber || nfcUid)) {
+      const ownerRecordsSnap = await adminDb
+        .collection('scanRecords')
+        .where('ownerId', '==', preSession.ownerId)
+        .limit(200)
+        .get();
+      const duplicate = ownerRecordsSnap.docs.some((d) => {
+        const rd = d.data();
+        if (cccdNumber && rd.cccdNumber === cccdNumber) return true;
+        if (nfcUid && rd.nfcUid && rd.nfcUid.toLowerCase() === nfcUid.toLowerCase()) return true;
+        return false;
+      });
+      if (duplicate) {
+        return res.status(200).json({
+          ok: true,
+          skippedDuplicate: true,
+          message: 'Thông tin CCCD/NFC này đã tồn tại trong hồ sơ của người nhận (đã bỏ qua trùng lặp).',
+        });
+      }
+    }
+
     const recordRef = adminDb.collection('scanRecords').doc();
 
     const result = await adminDb.runTransaction(async (tx) => {
@@ -251,11 +332,11 @@ app.post('/api/sessions/:sessionId/submit', async (req, res) => {
         ownerId: session.ownerId,
         sourceType: 'REMOTE_SESSION',
         cccdNumber,
-        oldIdNumber: cleanStr(payload.oldIdNumber, 32),
+        oldIdNumber: cleanStr(payload.oldIdNumber, 32).replace(/\s+/g, ''),
         fullName,
         dateOfBirth: cleanStr(payload.dateOfBirth, 32),
         gender: cleanStr(payload.gender, 32),
-        address: cleanStr(payload.address, 350),
+        address,
         issueDate: cleanStr(payload.issueDate, 32),
         expiryDate: cleanStr(payload.expiryDate, 32),
         nationality: cleanStr(payload.nationality, 64),
@@ -263,7 +344,7 @@ app.post('/api/sessions/:sessionId/submit', async (req, res) => {
         nfcType: cleanStr(payload.nfcType, 64),
         nfcPayload: cleanStr(payload.nfcPayload, 3000),
         rawContent,
-        note: cleanStr(payload.note, 500),
+        note,
         sessionLabel: cleanStr(session.title, 120),
         createdAt: FieldValue.serverTimestamp(),
       };
@@ -275,13 +356,21 @@ app.post('/api/sessions/:sessionId/submit', async (req, res) => {
         status: nextCount >= maxSub ? 'completed' : 'open',
       });
 
-      return { code: 201, recordId: recordRef.id };
+      return {
+        code: 201,
+        recordId: recordRef.id,
+        remaining: Math.max(0, maxSub - nextCount),
+      };
     });
 
     if (result.error) {
       return res.status(result.code).json({ error: result.error });
     }
-    return res.status(201).json({ ok: true, recordId: result.recordId });
+    return res.status(201).json({
+      ok: true,
+      recordId: result.recordId,
+      remaining: result.remaining,
+    });
   } catch (err) {
     console.error('Remote submit error:', err);
     return res.status(500).json({ error: 'Không thể gửi thông tin, vui lòng thử lại.' });

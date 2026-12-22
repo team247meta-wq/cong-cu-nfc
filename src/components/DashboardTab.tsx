@@ -9,7 +9,7 @@ import {
   Search,
   Trash2,
 } from 'lucide-react';
-import type { ScanRecord, ScanSourceType } from '../types';
+import type { ProcessingConfig, ScanRecord, ScanSourceType } from '../types';
 import {
   exportRecordsToCsv,
   exportRecordsToJson,
@@ -19,6 +19,7 @@ import {
 interface DashboardTabProps {
   user: User | null;
   records: ScanRecord[];
+  config: ProcessingConfig;
   onDeleteRecord: (id: string) => Promise<void>;
   onUpdateNote: (id: string, note: string) => Promise<void>;
   onSignIn: () => Promise<User | null>;
@@ -27,6 +28,8 @@ interface DashboardTabProps {
 const SOURCE_LABELS: Record<ScanSourceType, { label: string; cls: string }> = {
   CCCD_QR: { label: 'CCCD QR', cls: 'badge-blue' },
   CCCD_MRZ: { label: 'CCCD MRZ', cls: 'badge-blue' },
+  CCCD_COMBINED: { label: 'CCCD 2 mặt', cls: 'badge-blue' },
+  CCCD_MANUAL: { label: 'Nhập tay', cls: 'badge-slate' },
   REMOTE_SESSION: { label: 'Từ link từ xa', cls: 'badge-green' },
   NFC_READ: { label: 'Đọc NFC', cls: 'badge-amber' },
   NFC_WRITE: { label: 'Ghi NFC', cls: 'badge-slate' },
@@ -35,6 +38,7 @@ const SOURCE_LABELS: Record<ScanSourceType, { label: string; cls: string }> = {
 export const DashboardTab: React.FC<DashboardTabProps> = ({
   user,
   records,
+  config,
   onDeleteRecord,
   onUpdateNote,
   onSignIn,
@@ -70,7 +74,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
   const counts = useMemo(() => {
     return {
       total: records.length,
-      cccd: records.filter((r) => r.sourceType === 'CCCD_QR' || r.sourceType === 'CCCD_MRZ').length,
+      cccd: records.filter((r) => r.sourceType.startsWith('CCCD_')).length,
       remote: records.filter((r) => r.sourceType === 'REMOTE_SESSION').length,
       nfc: records.filter((r) => r.sourceType === 'NFC_READ' || r.sourceType === 'NFC_WRITE').length,
     };
@@ -118,14 +122,17 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
         <div className="card-header" style={{ flexWrap: 'wrap' }}>
           <div>
             <h2 className="card-title">Danh sách hồ sơ đã lưu</h2>
-            <p className="card-desc">Tự động cập nhật theo thời gian thực khi có người gửi từ xa.</p>
+            <p className="card-desc">
+              Xuất file theo cấu hình: ngày {config.exportDateFormat}, cột &ldquo;{config.csvDelimiter}&rdquo;
+              {config.maskSensitiveOnExport ? ' • Đang bật che 4 số giữa CCCD' : ''}
+            </p>
           </div>
           <div className="btn-row">
             <button
               type="button"
               className="btn btn-secondary btn-sm"
               disabled={filtered.length === 0}
-              onClick={() => exportRecordsToCsv(filtered)}
+              onClick={() => exportRecordsToCsv(filtered, config)}
             >
               <FileSpreadsheet size={15} /> Xuất Excel (CSV)
             </button>
@@ -133,7 +140,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
               type="button"
               className="btn btn-secondary btn-sm"
               disabled={filtered.length === 0}
-              onClick={() => exportRecordsToJson(filtered)}
+              onClick={() => exportRecordsToJson(filtered, config)}
             >
               <Download size={15} /> Xuất JSON
             </button>
@@ -159,14 +166,16 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
 
           <select
             className="select"
-            style={{ width: 'auto', minWidth: 180 }}
+            style={{ width: 'auto', minWidth: 190 }}
             value={filterType}
             onChange={(e) => setFilterType(e.target.value as 'ALL' | ScanSourceType)}
           >
             <option value="ALL">Tất cả nguồn dữ liệu</option>
             <option value="REMOTE_SESSION">Nhận từ link từ xa</option>
+            <option value="CCCD_COMBINED">CCCD gộp 2 mặt</option>
             <option value="CCCD_QR">CCCD QR</option>
             <option value="CCCD_MRZ">CCCD MRZ</option>
+            <option value="CCCD_MANUAL">Nhập &amp; xác thực tay</option>
             <option value="NFC_READ">Đọc NFC</option>
             <option value="NFC_WRITE">Ghi NFC</option>
           </select>
@@ -237,9 +246,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                     </div>
                   )}
 
-                  {rec.nfcPayload && (
-                    <pre className="code-block mono">{rec.nfcPayload}</pre>
-                  )}
+                  {rec.nfcPayload && <pre className="code-block mono">{rec.nfcPayload}</pre>}
 
                   {editingNoteId === rec.id ? (
                     <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>

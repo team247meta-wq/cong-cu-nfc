@@ -43,7 +43,7 @@ export function isWebNfcSupported(): boolean {
   return typeof window !== 'undefined' && 'NDEFReader' in window;
 }
 
-function bytesToHex(bytes: Uint8Array, limit = 48): string {
+function bytesToHex(bytes: Uint8Array, limit = 64): string {
   const slice = bytes.slice(0, limit);
   const hex = Array.from(slice)
     .map((b) => b.toString(16).padStart(2, '0').toUpperCase())
@@ -110,6 +110,7 @@ export async function startWebNfcScan(
             type: r.recordType,
             mediaType: r.mediaType,
             text: r.decodedText,
+            hex: r.hexPreview,
           })),
         },
         null,
@@ -125,7 +126,7 @@ export async function startWebNfcScan(
   await reader.scan({ signal });
 }
 
-export type NfcWriteFormat = 'text' | 'url' | 'json' | 'vcard';
+export type NfcWriteFormat = 'text' | 'url' | 'json' | 'wifi' | 'vcard';
 
 export async function writeWebNfcTag(
   format: NfcWriteFormat,
@@ -140,7 +141,7 @@ export async function writeWebNfcTag(
     throw new Error('Vui lòng nhập nội dung cần ghi lên thẻ NFC.');
   }
 
-  if (format === 'text') {
+  if (format === 'text' || format === 'wifi') {
     await reader.write({
       records: [{ recordType: 'text', data: trimmed }],
     });
@@ -158,7 +159,7 @@ export async function writeWebNfcTag(
   }
 
   if (format === 'json') {
-    JSON.parse(trimmed); // validate JSON syntax before writing
+    JSON.parse(trimmed);
     const encoder = new TextEncoder();
     await reader.write({
       records: [
@@ -172,7 +173,6 @@ export async function writeWebNfcTag(
     return;
   }
 
-  // vCard
   const encoder = new TextEncoder();
   await reader.write({
     records: [
@@ -185,26 +185,30 @@ export async function writeWebNfcTag(
   });
 }
 
-export function createSimulatedNfcReading(): NfcScanResult {
+export function createSimulatedNfcReading(index = 1): NfcScanResult {
   const samplePayload = JSON.stringify(
     {
-      maThe: 'NV-2026-089',
-      hoTen: 'TRẦN MINH KHÔI',
-      phongBan: 'Kỹ thuật & Vận hành',
+      maThe: `NV-2026-0${80 + index}`,
+      hoTen: index % 2 === 1 ? 'TRẦN MINH KHÔI' : 'LÊ THỊ MAI ANH',
+      phongBan: index % 2 === 1 ? 'Kỹ thuật & Vận hành' : 'Chăm sóc khách hàng',
       trangThai: 'Hoạt động',
     },
     null,
     2
   );
+  const hexSample = Array.from(new TextEncoder().encode(samplePayload).slice(0, 48))
+    .map((b) => b.toString(16).padStart(2, '0').toUpperCase())
+    .join(' ');
   const record: DecodedNdefRecord = {
     recordType: 'mime',
     mediaType: 'application/json',
     decodedText: samplePayload,
-    hexPreview: '7B 0A 20 20 22 6D 61 54 68 65 22 3A 20 22 4E 56 ...',
+    hexPreview: `${hexSample} ...`,
   };
+  const suffix = (0x80 + index).toString(16).toUpperCase().padStart(2, '0');
 
   return {
-    uid: '04:A2:7F:9C:12:4E:80',
+    uid: `04:A2:7F:9C:12:4E:${suffix}`,
     recordCount: 1,
     typeSummary: 'application/json',
     payloadSummary: samplePayload,

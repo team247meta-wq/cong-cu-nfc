@@ -4,7 +4,7 @@ rules_version = '2';
 // - Collection scanRecords (ID: auto-generated)
 //   Fields:
 //     ownerId: string (required, immutable, 1..128 chars)
-//     sourceType: string (required, immutable, one of CCCD_QR, CCCD_MRZ, NFC_READ, NFC_WRITE, REMOTE_SESSION)
+//     sourceType: string (required, immutable, one of CCCD_QR, CCCD_MRZ, CCCD_COMBINED, CCCD_MANUAL, NFC_READ, NFC_WRITE, REMOTE_SESSION)
 //     cccdNumber: string (optional, immutable on update, <= 32 chars)
 //     oldIdNumber: string (optional, immutable on update, <= 32 chars)
 //     fullName: string (optional, immutable on update, <= 160 chars)
@@ -27,11 +27,31 @@ rules_version = '2';
 //     ownerId: string (required)
 //     title: string (required, <= 120 chars)
 //     status: string (required, open | completed | closed)
+//     allowedMode: string (optional, all | cccd_qr | cccd_full | nfc_remote)
+//     requireNote: bool (optional)
 //     tokenHash: string (required, SHA-256 hex digest)
 //     submissionCount: int (required)
 //     maxSubmissions: int (required)
 //     createdAt: timestamp (required)
 //     expiresAt: timestamp (required)
+// - Collection userSettings (ID: userId == request.auth.uid)
+//   Fields:
+//     ownerId: string (required, immutable, == userId)
+//     qrDecodeProfile: string (required, fast | balanced | deep)
+//     autoSaveOnScan: bool (required)
+//     beepOnScan: bool (required)
+//     uppercaseName: bool (required)
+//     normalizeAddress: bool (required)
+//     validateCccdStructure: bool (required)
+//     deduplicateMode: string (required, allow | warn | skip)
+//     nfcContinuousMode: bool (required)
+//     defaultSessionMaxSub: int (required, 1..20)
+//     defaultSessionHours: int (required, 1..168)
+//     defaultNotePrefix: string (required, <= 80 chars)
+//     exportDateFormat: string (required, DD/MM/YYYY | YYYY-MM-DD)
+//     maskSensitiveOnExport: bool (required)
+//     csvDelimiter: string (required, ',' | ';')
+//     updatedAt: timestamp (required, == request.time)
 //
 // Access Matrix:
 // - scanRecords:
@@ -42,11 +62,19 @@ rules_version = '2';
 // - remoteSessions:
 //     get, list: authenticated owner only (resource.data.ownerId == request.auth.uid)
 //     create, update, delete: server-only via Admin SDK (allow write: if false)
+// - userSettings:
+//     get, delete: authenticated owner only (request.auth.uid == userId)
+//     list: denied (no cross-user enumeration)
+//     create, update: authenticated owner only (request.auth.uid == userId && ownerId == userId && isValidUserSettings)
 
 service cloud.firestore {
   match /databases/{database}/documents {
     function isAuthenticated() {
       return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
     }
 
     function isRecordOwner(data) {
@@ -96,7 +124,15 @@ service cloud.firestore {
         && data.ownerId.size() > 0
         && data.ownerId.size() <= 128
         && data.sourceType is string
-        && data.sourceType in ['CCCD_QR', 'CCCD_MRZ', 'NFC_READ', 'NFC_WRITE', 'REMOTE_SESSION']
+        && data.sourceType in [
+          'CCCD_QR',
+          'CCCD_MRZ',
+          'CCCD_COMBINED',
+          'CCCD_MANUAL',
+          'NFC_READ',
+          'NFC_WRITE',
+          'REMOTE_SESSION'
+        ]
         && data.createdAt is timestamp
         && (!('updatedAt' in data) || data.updatedAt is timestamp)
         && isOptionalString(data, 'cccdNumber', 32)
@@ -116,12 +152,86 @@ service cloud.firestore {
         && isOptionalString(data, 'sessionLabel', 120);
     }
 
+    function isValidUserSettings(data, userId) {
+      return hasRequiredFields(data, [
+          'ownerId',
+          'qrDecodeProfile',
+          'autoSaveOnScan',
+          'beepOnScan',
+          'uppercaseName',
+          'normalizeAddress',
+          'validateCccdStructure',
+          'deduplicateMode',
+          'nfcContinuousMode',
+          'defaultSessionMaxSub',
+          'defaultSessionHours',
+          'defaultNotePrefix',
+          'exportDateFormat',
+          'maskSensitiveOnExport',
+          'csvDelimiter',
+          'updatedAt'
+        ])
+        && hasOnlyAllowedFields(data, [
+          'ownerId',
+          'qrDecodeProfile',
+          'autoSaveOnScan',
+          'beepOnScan',
+          'uppercaseName',
+          'normalizeAddress',
+          'validateCccdStructure',
+          'deduplicateMode',
+          'nfcContinuousMode',
+          'defaultSessionMaxSub',
+          'defaultSessionHours',
+          'defaultNotePrefix',
+          'exportDateFormat',
+          'maskSensitiveOnExport',
+          'csvDelimiter',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId.size() <= 128
+        && data.qrDecodeProfile is string
+        && data.qrDecodeProfile in ['fast', 'balanced', 'deep']
+        && data.autoSaveOnScan is bool
+        && data.beepOnScan is bool
+        && data.uppercaseName is bool
+        && data.normalizeAddress is bool
+        && data.validateCccdStructure is bool
+        && data.deduplicateMode is string
+        && data.deduplicateMode in ['allow', 'warn', 'skip']
+        && data.nfcContinuousMode is bool
+        && data.defaultSessionMaxSub is int
+        && data.defaultSessionMaxSub >= 1
+        && data.defaultSessionMaxSub <= 20
+        && data.defaultSessionHours is int
+        && data.defaultSessionHours >= 1
+        && data.defaultSessionHours <= 168
+        && data.defaultNotePrefix is string
+        && data.defaultNotePrefix.size() <= 80
+        && data.exportDateFormat is string
+        && data.exportDateFormat in ['DD/MM/YYYY', 'YYYY-MM-DD']
+        && data.maskSensitiveOnExport is bool
+        && data.csvDelimiter is string
+        && data.csvDelimiter in [',', ';']
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
     match /scanRecords/{recordId} {
       allow get, list: if isRecordOwner(resource.data);
 
       allow create: if isRecordOwner(request.resource.data)
         && isValidScanRecord(request.resource.data)
-        && request.resource.data.sourceType in ['CCCD_QR', 'CCCD_MRZ', 'NFC_READ', 'NFC_WRITE']
+        && request.resource.data.sourceType in [
+          'CCCD_QR',
+          'CCCD_MRZ',
+          'CCCD_COMBINED',
+          'CCCD_MANUAL',
+          'NFC_READ',
+          'NFC_WRITE'
+        ]
         && !('sessionLabel' in request.resource.data)
         && !('updatedAt' in request.resource.data)
         && request.resource.data.createdAt == request.time;
@@ -156,6 +266,15 @@ service cloud.firestore {
     match /remoteSessions/{sessionId} {
       allow get, list: if isRecordOwner(resource.data);
       allow write: if false;
+    }
+
+    match /userSettings/{userId} {
+      allow get, delete: if isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId) && isValidUserSettings(request.resource.data, userId);
+      allow update: if isOwner(userId)
+        && areImmutableFieldsUnchanged(['ownerId'])
+        && isValidUserSettings(request.resource.data, userId);
     }
   }
 }

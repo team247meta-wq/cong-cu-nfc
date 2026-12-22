@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { AlertCircle, CheckCircle2, ShieldCheck } from 'lucide-react';
-import type { ParsedCccdData } from '../types';
+import { AlertCircle, CheckCircle2, Nfc, QrCode, RotateCw, ShieldCheck } from 'lucide-react';
+import type { NfcScanResult, ParsedCccdData, RemoteCaptureMode } from '../types';
 import { CccdScannerTab } from './CccdScannerTab';
+import { NfcToolTab } from './NfcToolTab';
 
 interface RemoteSubmitPageProps {
   sessionId: string;
@@ -12,6 +13,8 @@ interface SessionPublicInfo {
   valid: boolean;
   title: string;
   status: string;
+  allowedMode: RemoteCaptureMode;
+  requireNote: boolean;
   remaining: number;
   expiresAt: string | null;
 }
@@ -22,9 +25,11 @@ export const RemoteSubmitPage: React.FC<RemoteSubmitPageProps> = ({
 }) => {
   const [loading, setLoading] = useState(true);
   const [sessionInfo, setSessionInfo] = useState<SessionPublicInfo | null>(null);
+  const [remoteTab, setRemoteTab] = useState<'cccd' | 'nfc'>('cccd');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [submitted, setSubmitted] = useState(false);
+  const [submittedMsg, setSubmittedMsg] = useState<string | null>(null);
+  const [remainingAfterSubmit, setRemainingAfterSubmit] = useState<number>(0);
 
   useEffect(() => {
     let active = true;
@@ -39,6 +44,10 @@ export const RemoteSubmitPage: React.FC<RemoteSubmitPageProps> = ({
           setError(data.error || 'Liên kết không hợp lệ hoặc đã hết hạn.');
         } else {
           setSessionInfo(data);
+          setRemainingAfterSubmit(data.remaining ?? 0);
+          if (data.allowedMode === 'nfc_remote') {
+            setRemoteTab('nfc');
+          }
         }
       } catch {
         if (active) setError('Không thể kết nối đến máy chủ. Vui lòng thử lại.');
@@ -51,7 +60,7 @@ export const RemoteSubmitPage: React.FC<RemoteSubmitPageProps> = ({
     };
   }, [sessionId, token]);
 
-  const handleRemoteSubmit = async (data: ParsedCccdData, note: string): Promise<boolean> => {
+  const sendPayload = async (dataPayload: Record<string, string>): Promise<boolean> => {
     setSubmitting(true);
     setError('');
     try {
@@ -60,19 +69,7 @@ export const RemoteSubmitPage: React.FC<RemoteSubmitPageProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           token,
-          data: {
-            cccdNumber: data.cccdNumber,
-            oldIdNumber: data.oldIdNumber,
-            fullName: data.fullName,
-            dateOfBirth: data.dateOfBirth,
-            gender: data.gender,
-            address: data.address,
-            issueDate: data.issueDate,
-            expiryDate: data.expiryDate,
-            nationality: data.nationality,
-            rawContent: data.rawContent,
-            note,
-          },
+          data: dataPayload,
         }),
       });
       const resData = await resp.json();
@@ -80,7 +77,12 @@ export const RemoteSubmitPage: React.FC<RemoteSubmitPageProps> = ({
         setError(resData.error || 'Không thể gửi thông tin.');
         return false;
       }
-      setSubmitted(true);
+      setRemainingAfterSubmit(typeof resData.remaining === 'number' ? resData.remaining : 0);
+      setSubmittedMsg(
+        resData.skippedDuplicate
+          ? resData.message
+          : 'Thông tin đã được chuẩn hóa và chuyển an toàn tới người quản lý phiên.'
+      );
       return true;
     } catch {
       setError('Lỗi kết nối khi gửi thông tin. Vui lòng thử lại.');
@@ -90,19 +92,56 @@ export const RemoteSubmitPage: React.FC<RemoteSubmitPageProps> = ({
     }
   };
 
+  const handleRemoteCccdSubmit = async (data: ParsedCccdData, note: string): Promise<boolean> => {
+    return sendPayload({
+      cccdNumber: data.cccdNumber,
+      oldIdNumber: data.oldIdNumber,
+      fullName: data.fullName,
+      dateOfBirth: data.dateOfBirth,
+      gender: data.gender,
+      address: data.address,
+      issueDate: data.issueDate,
+      expiryDate: data.expiryDate,
+      nationality: data.nationality,
+      rawContent: data.rawContent,
+      note,
+    });
+  };
+
+  const handleRemoteNfcSubmit = async (
+    result: NfcScanResult,
+    _sourceType: 'NFC_READ' | 'NFC_WRITE',
+    note: string
+  ): Promise<boolean> => {
+    return sendPayload({
+      nfcUid: result.uid,
+      nfcType: result.typeSummary,
+      nfcPayload: result.payloadSummary,
+      rawContent: result.rawContent,
+      note,
+    });
+  };
+
+  const allowedMode = sessionInfo?.allowedMode || 'all';
+
   return (
     <div className="remote-shell">
       <div className="card" style={{ marginBottom: 18 }}>
-        <div className="brand">
-          <div className="brand-icon">
-            <ShieldCheck size={22} />
+        <div className="card-header" style={{ marginBottom: 0 }}>
+          <div className="brand">
+            <div className="brand-icon">
+              <ShieldCheck size={22} />
+            </div>
+            <div>
+              <h1 className="brand-title">Gửi thông tin từ xa</h1>
+              <p className="brand-sub">
+                {sessionInfo?.title || 'Quét CCCD hoặc chạm thẻ NFC để gửi thông tin an toàn'}
+              </p>
+            </div>
           </div>
-          <div>
-            <h1 className="brand-title">Gửi thông tin CCCD từ xa</h1>
-            <p className="brand-sub">
-              {sessionInfo?.title || 'Quét mã QR hoặc tải ảnh mặt trước CCCD để gửi thông tin chính xác'}
-            </p>
-          </div>
+          {sessionInfo?.valid && (
+            <span className="badge badge-green">Còn {remainingAfterSubmit} lượt</span>
+          )}
         </div>
       </div>
 
@@ -115,13 +154,20 @@ export const RemoteSubmitPage: React.FC<RemoteSubmitPageProps> = ({
             <span>{error}</span>
           </div>
         </div>
-      ) : submitted ? (
+      ) : submittedMsg ? (
         <div className="card empty-state">
           <CheckCircle2 size={48} color="#047857" style={{ marginBottom: 12 }} />
           <h2 style={{ margin: '0 0 8px', color: '#0f172a' }}>Đã gửi thông tin thành công!</h2>
-          <p style={{ maxWidth: 420, margin: '0 auto', fontSize: 14 }}>
-            Thông tin CCCD của bạn đã được chuyển an toàn tới người tạo liên kết. Bạn có thể đóng trang này ngay bây giờ.
-          </p>
+          <p style={{ maxWidth: 440, margin: '0 auto 16px', fontSize: 14 }}>{submittedMsg}</p>
+          {remainingAfterSubmit > 0 && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setSubmittedMsg(null)}
+            >
+              <RotateCw size={15} /> Gửi thêm hồ sơ tiếp theo (còn {remainingAfterSubmit} lượt)
+            </button>
+          )}
         </div>
       ) : !sessionInfo?.valid ? (
         <div className="card">
@@ -139,12 +185,44 @@ export const RemoteSubmitPage: React.FC<RemoteSubmitPageProps> = ({
           </div>
         </div>
       ) : (
-        <CccdScannerTab
-          onSaveRecord={handleRemoteSubmit}
-          saving={submitting}
-          isRemoteMode
-          submitLabel="Xác nhận & Gửi thông tin CCCD"
-        />
+        <div>
+          {allowedMode === 'all' && (
+            <div className="pill-group" style={{ justifyContent: 'center' }}>
+              <button
+                type="button"
+                className={`pill-btn ${remoteTab === 'cccd' ? 'active' : ''}`}
+                onClick={() => setRemoteTab('cccd')}
+              >
+                <QrCode size={15} /> Quét CCCD (Ảnh / Camera / 2 mặt)
+              </button>
+              <button
+                type="button"
+                className={`pill-btn ${remoteTab === 'nfc' ? 'active' : ''}`}
+                onClick={() => setRemoteTab('nfc')}
+              >
+                <Nfc size={15} /> Chạm thẻ NFC
+              </button>
+            </div>
+          )}
+
+          {allowedMode === 'nfc_remote' || (allowedMode === 'all' && remoteTab === 'nfc') ? (
+            <NfcToolTab
+              onSaveNfc={handleRemoteNfcSubmit}
+              saving={submitting}
+              isRemoteMode
+              requireNote={sessionInfo.requireNote}
+            />
+          ) : (
+            <CccdScannerTab
+              onSaveRecord={handleRemoteCccdSubmit}
+              saving={submitting}
+              isRemoteMode
+              requireNote={sessionInfo.requireNote}
+              initialMode={allowedMode === 'cccd_full' ? 'dual' : 'upload'}
+              submitLabel="Xác nhận & Gửi thông tin CCCD"
+            />
+          )}
+        </div>
       )}
     </div>
   );

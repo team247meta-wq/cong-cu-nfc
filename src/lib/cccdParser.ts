@@ -1,5 +1,11 @@
 import jsQR from 'jsqr';
-import type { ParsedCccdData, ScanRecord } from '../types';
+import type {
+  ParsedCccdData,
+  ProcessingConfig,
+  QrDecodeProfile,
+  ScanRecord,
+} from '../types';
+import { formatExportDate, maskCccdNumber } from './processingPipeline';
 
 const PROVINCE_CODES: Record<string, string> = {
   '001': 'Hà Nội',
@@ -83,11 +89,6 @@ export function lookupProvinceFromCccd(cccdNumber: string): string | undefined {
   return undefined;
 }
 
-/**
- * Parse Vietnamese CCCD QR payload:
- * Standard 7 fields: CCCD|CMND_CU|HO_TEN|DDMMYYYY|GIOI_TINH|DIA_CHI|NGAY_CAP
- * Some cards omit old CMND (empty 2nd segment) or append extra metadata.
- */
 export function parseCccdQr(rawInput: string): ParsedCccdData | null {
   const raw = rawInput.trim();
   if (!raw || !raw.includes('|')) return null;
@@ -98,7 +99,6 @@ export function parseCccdQr(rawInput: string): ParsedCccdData | null {
   const cccdNumber = parts[0].replace(/\s+/g, '');
   if (!/^\d{9,12}$/.test(cccdNumber)) return null;
 
-  // Handle both 7-part standard (with oldId slot) and 6-part variant without oldId slot
   let oldIdNumber = '';
   let fullName = '';
   let dobRaw = '';
@@ -114,7 +114,6 @@ export function parseCccdQr(rawInput: string): ParsedCccdData | null {
     address = parts[5];
     issueDateRaw = parts[6];
   } else {
-    // 5 or 6 fields: check if parts[1] looks like an ID number or a name
     if (/^\d{8,12}$/.test(parts[1]) || parts[1] === '') {
       oldIdNumber = parts[1];
       fullName = parts[2] || '';
@@ -172,12 +171,6 @@ function formatMrzDate(yymmdd: string, isExpiry = false): string {
   return `${dd}/${mm}/${year}`;
 }
 
-/**
- * Parse ICAO 9303 TD1 3-line MRZ on the back of Vietnamese CCCD:
- * Line 1: IDVNM<9-digit-doc><check><12-digit-cccd><<<
- * Line 2: <YYMMDD><check><M/F><YYMMDD><check><VNM><<<<<<<<<<<check>
- * Line 3: SURNAME<<GIVEN<NAMES<<<<<<<<<<
- */
 export function parseCccdMrz(rawInput: string): ParsedCccdData | null {
   const lines = rawInput
     .toUpperCase()
@@ -247,7 +240,7 @@ function tryJsQrOnRegion(
   sw: number,
   sh: number,
   targetMaxDim: number,
-  enhanceContrast = false
+  contrastFactor: number | null = null
 ): string | null {
   const scale = Math.min(1, targetMaxDim / Math.max(sw, sh));
   const cw = Math.max(1, Math.round(sw * scale));
@@ -263,16 +256,14 @@ function tryJsQrOnRegion(
   ctx.drawImage(img, sx, sy, sw, sh, 0, 0, cw, ch);
 
   const imageData = ctx.getImageData(0, 0, cw, ch);
-  if (enhanceContrast) {
+  if (contrastFactor !== null) {
     const d = imageData.data;
-    // Convert to high-contrast grayscale to overcome plastic glare on CCCD cards
     let sum = 0;
     for (let i = 0; i < d.length; i += 4) {
-      const gray = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-      sum += gray;
+      sum += 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
     }
     const mean = sum / (d.length / 4);
-    const threshold = mean * 0.92;
+    const threshold = mean * contrastFactor;
     for (let i = 0; i < d.length; i += 4) {
       const gray = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
       const v = gray > threshold ? 255 : 0;
@@ -289,10 +280,15 @@ function tryJsQrOnRegion(
 }
 
 /**
- * Multi-pass QR decoder specifically tuned for Vietnamese CCCD photos
- * where the QR sits in the top-right corner of the card.
+ * Configurable multi-pass QR decoder for Vietnamese CCCD photos.
+ * - fast: Full image + top-right corner
+ * - balanced: Full image multi-res + 4 corners + 1 contrast pass
+ * - deep: Full multi-res + tight/wide 4 corners + center + multi-threshold binarization
  */
-export async function decodeQrFromImageFile(file: File): Promise<string | null> {
+export async function decodeQrFromImageFile(
+  file: File,
+  profile: QrDecodeProfile = 'balanced'
+): Promise<string | null> {
   const url = URL.createObjectURL(file);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -305,30 +301,51 @@ export async function decodeQrFromImageFile(file: File): Promise<string | null> 
     const w = img.naturalWidth;
     const h = img.naturalHeight;
 
-    // Pass 1: Full image at standard & high resolution
-    for (const dim of [1200, 1800, 2600]) {
-      const hit = tryJsQrOnRegion(img, 0, 0, w, h, dim, false);
+    const fullDims =
+      profile === 'fast' ? [1200] : profile === 'balanced' ? [1200, 1800] : [1000, 1600, 2400];
+    for (const dim of fullDims) {
+      const hit = tryJsQrOnRegion(img, 0, 0, w, h, dim, null);
       if (hit) return hit;
     }
 
-    // Pass 2: Corner crops (top-right first for standard CCCD orientation, then other 3 corners if rotated)
-    const crops: Array<[number, number, number, number]> = [
-      [w * 0.52, 0, w * 0.48, h * 0.55], // Top-right
-      [w * 0.4, 0, w * 0.6, h * 0.65],   // Wider top-right
-      [0, 0, w * 0.5, h * 0.55],         // Top-left (rotated)
-      [w * 0.5, h * 0.45, w * 0.5, h * 0.55], // Bottom-right (rotated)
-      [0, h * 0.45, w * 0.5, h * 0.55],  // Bottom-left (rotated)
+    const baseCrops: Array<[number, number, number, number]> = [
+      [w * 0.52, 0, w * 0.48, h * 0.55],
+      [w * 0.4, 0, w * 0.6, h * 0.65],
     ];
 
+    const extraCrops: Array<[number, number, number, number]> = [
+      [0, 0, w * 0.5, h * 0.55],
+      [w * 0.5, h * 0.45, w * 0.5, h * 0.55],
+      [0, h * 0.45, w * 0.5, h * 0.55],
+    ];
+
+    const deepCrops: Array<[number, number, number, number]> = [
+      [w * 0.62, 0, w * 0.38, h * 0.45],
+      [w * 0.25, h * 0.15, w * 0.5, h * 0.5],
+      [w * 0.5, h * 0.1, w * 0.5, h * 0.6],
+    ];
+
+    const crops =
+      profile === 'fast'
+        ? baseCrops
+        : profile === 'balanced'
+          ? [...baseCrops, ...extraCrops]
+          : [...baseCrops, ...extraCrops, ...deepCrops];
+
+    const thresholds =
+      profile === 'fast' ? [null] : profile === 'balanced' ? [null, 0.92] : [null, 0.85, 0.95, 1.05];
+
     for (const [sx, sy, sw, sh] of crops) {
-      const hit = tryJsQrOnRegion(img, sx, sy, sw, sh, 1200, false);
-      if (hit) return hit;
-      const contrastHit = tryJsQrOnRegion(img, sx, sy, sw, sh, 1200, true);
-      if (contrastHit) return contrastHit;
+      for (const th of thresholds) {
+        const hit = tryJsQrOnRegion(img, sx, sy, sw, sh, 1200, th);
+        if (hit) return hit;
+      }
     }
 
-    // Pass 3: Full image with high-contrast binarization
-    return tryJsQrOnRegion(img, 0, 0, w, h, 1600, true);
+    if (profile !== 'fast') {
+      return tryJsQrOnRegion(img, 0, 0, w, h, 1600, 0.92);
+    }
+    return null;
   } finally {
     URL.revokeObjectURL(url);
   }
@@ -367,7 +384,14 @@ function escapeCsvCell(value: string): string {
   return `"${safe}"`;
 }
 
-export function exportRecordsToCsv(records: ScanRecord[]): void {
+export function exportRecordsToCsv(
+  records: ScanRecord[],
+  config?: Pick<ProcessingConfig, 'exportDateFormat' | 'maskSensitiveOnExport' | 'csvDelimiter'>
+): void {
+  const dateFmt = config?.exportDateFormat || 'DD/MM/YYYY';
+  const mask = Boolean(config?.maskSensitiveOnExport);
+  const sep = config?.csvDelimiter || ',';
+
   const headers = [
     'Loại nguồn',
     'Số CCCD',
@@ -388,14 +412,14 @@ export function exportRecordsToCsv(records: ScanRecord[]): void {
 
   const rows = records.map((r) => [
     r.sourceType || '',
-    r.cccdNumber || '',
+    maskCccdNumber(r.cccdNumber, mask),
     r.oldIdNumber || '',
     r.fullName || '',
-    r.dateOfBirth || '',
+    formatExportDate(r.dateOfBirth, dateFmt),
     r.gender || '',
     r.address || '',
-    r.issueDate || '',
-    r.expiryDate || '',
+    formatExportDate(r.issueDate, dateFmt),
+    formatExportDate(r.expiryDate, dateFmt),
     r.nfcUid || '',
     r.nfcType || '',
     r.nfcPayload || '',
@@ -407,16 +431,26 @@ export function exportRecordsToCsv(records: ScanRecord[]): void {
   const csvBody =
     '\uFEFF' +
     [headers, ...rows]
-      .map((row) => row.map(escapeCsvCell).join(','))
+      .map((row) => row.map(escapeCsvCell).join(sep))
       .join('\r\n');
 
   const blob = new Blob([csvBody], { type: 'text/csv;charset=utf-8;' });
   triggerDownload(blob, `cccd-nfc-export-${new Date().toISOString().slice(0, 10)}.csv`);
 }
 
-export function exportRecordsToJson(records: ScanRecord[]): void {
+export function exportRecordsToJson(
+  records: ScanRecord[],
+  config?: Pick<ProcessingConfig, 'exportDateFormat' | 'maskSensitiveOnExport'>
+): void {
+  const dateFmt = config?.exportDateFormat || 'DD/MM/YYYY';
+  const mask = Boolean(config?.maskSensitiveOnExport);
+
   const cleaned = records.map((r) => ({
     ...r,
+    cccdNumber: maskCccdNumber(r.cccdNumber, mask),
+    dateOfBirth: formatExportDate(r.dateOfBirth, dateFmt),
+    issueDate: formatExportDate(r.issueDate, dateFmt),
+    expiryDate: formatExportDate(r.expiryDate, dateFmt),
     createdAt: r.createdAt?.toDate ? r.createdAt.toDate().toISOString() : null,
     updatedAt: r.updatedAt?.toDate ? r.updatedAt.toDate().toISOString() : null,
   }));

@@ -1,19 +1,26 @@
 import React, { useEffect, useRef, useState } from 'react';
 import jsQR from 'jsqr';
 import {
+  AlertCircle,
   Camera,
   CameraOff,
   CheckCircle2,
   ClipboardCopy,
   FileImage,
   FileText,
+  Images,
+  Layers,
+  PenSquare,
   QrCode,
   Save,
   Send,
   Sparkles,
-  AlertCircle,
 } from 'lucide-react';
-import type { ParsedCccdData } from '../types';
+import {
+  DEFAULT_PROCESSING_CONFIG,
+  type ParsedCccdData,
+  type ProcessingConfig,
+} from '../types';
 import {
   decodeQrFromImageFile,
   formatRecordAsText,
@@ -22,23 +29,51 @@ import {
   SAMPLE_CCCD_MRZ,
   SAMPLE_CCCD_QR,
 } from '../lib/cccdParser';
+import {
+  analyzeCccdStructure,
+  combineFrontAndBackCccd,
+  processCccdWithConfig,
+  triggerScanFeedback,
+} from '../lib/processingPipeline';
 
-type ScanMode = 'upload' | 'camera' | 'mrz' | 'paste';
+export type CccdScanMode =
+  | 'upload'
+  | 'batch'
+  | 'dual'
+  | 'camera'
+  | 'mrz'
+  | 'paste'
+  | 'manual';
+
+interface BatchItemResult {
+  fileName: string;
+  ok: boolean;
+  data?: ParsedCccdData;
+  error?: string;
+}
 
 interface CccdScannerTabProps {
   onSaveRecord: (data: ParsedCccdData, note: string) => Promise<boolean>;
+  onSaveBatch?: (items: ParsedCccdData[], note: string) => Promise<number>;
   saving: boolean;
+  config?: ProcessingConfig;
   submitLabel?: string;
   isRemoteMode?: boolean;
+  initialMode?: CccdScanMode;
+  requireNote?: boolean;
 }
 
 export const CccdScannerTab: React.FC<CccdScannerTabProps> = ({
   onSaveRecord,
+  onSaveBatch,
   saving,
+  config = DEFAULT_PROCESSING_CONFIG,
   submitLabel,
   isRemoteMode = false,
+  initialMode = 'upload',
+  requireNote = false,
 }) => {
-  const [mode, setMode] = useState<ScanMode>('upload');
+  const [mode, setMode] = useState<CccdScanMode>(initialMode);
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState('');
   const [imageProcessing, setImageProcessing] = useState(false);
@@ -47,14 +82,39 @@ export const CccdScannerTab: React.FC<CccdScannerTabProps> = ({
   const [pasteInput, setPasteInput] = useState('');
   const [parsed, setParsed] = useState<ParsedCccdData | null>(null);
   const [note, setNote] = useState('');
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'warning' | 'danger'; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<{
+    type: 'success' | 'warning' | 'danger' | 'info';
+    text: string;
+  } | null>(null);
   const [copied, setCopied] = useState(false);
+
+  // Batch mode state
+  const [batchResults, setBatchResults] = useState<BatchItemResult[]>([]);
+  const [batchProgress, setBatchProgress] = useState<string>('');
+
+  // Dual-side (QR + MRZ) mode state
+  const [dualFront, setDualFront] = useState<ParsedCccdData | null>(null);
+  const [dualMrzText, setDualMrzText] = useState('');
+
+  // Manual verify mode state
+  const [manualForm, setManualForm] = useState({
+    cccdNumber: '',
+    oldIdNumber: '',
+    fullName: '',
+    dateOfBirth: '',
+    gender: 'Nam',
+    address: '',
+    issueDate: '',
+    expiryDate: '',
+  });
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const batchInputRef = useRef<HTMLInputElement | null>(null);
+  const dualFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const stopCamera = () => {
     if (rafRef.current) {
@@ -69,25 +129,39 @@ export const CccdScannerTab: React.FC<CccdScannerTabProps> = ({
   };
 
   useEffect(() => {
-    return () => {
-      stopCamera();
-    };
+    return () => stopCamera();
   }, []);
 
   useEffect(() => {
-    if (mode !== 'camera') {
-      stopCamera();
-    }
+    if (mode !== 'camera') stopCamera();
   }, [mode]);
 
-  const applyQrString = (raw: string, originLabel: string) => {
+  useEffect(() => {
+    setMode(initialMode);
+  }, [initialMode]);
+
+  const finalizeParsedResult = async (rawParsed: ParsedCccdData, originLabel: string) => {
+    const processed = processCccdWithConfig(rawParsed, config);
+    setParsed(processed);
+    triggerScanFeedback(config.beepOnScan);
+
+    const hasWarnings = (processed.structureWarnings?.length || 0) > 0;
+    setFeedback({
+      type: hasWarnings ? 'warning' : 'success',
+      text: hasWarnings
+        ? `Đã đọc từ ${originLabel}, nhưng phát hiện cảnh báo kiểm tra cấu trúc CCCD bên phải.`
+        : `Đã đọc & chuẩn hóa thành công thông tin CCCD từ ${originLabel}.`,
+    });
+
+    if (config.autoSaveOnScan && !isRemoteMode) {
+      await onSaveRecord(processed, note);
+    }
+  };
+
+  const applyQrString = async (raw: string, originLabel: string) => {
     const result = parseCccdQr(raw);
     if (result) {
-      setParsed(result);
-      setFeedback({
-        type: 'success',
-        text: `Đã đọc thành công thông tin CCCD từ ${originLabel}.`,
-      });
+      await finalizeParsedResult(result, originLabel);
       return true;
     }
     setFeedback({
@@ -138,7 +212,7 @@ export const CccdScannerTab: React.FC<CccdScannerTabProps> = ({
               });
               if (code?.data) {
                 stopCamera();
-                applyQrString(code.data, 'camera trực tiếp');
+                void applyQrString(code.data, 'camera trực tiếp');
                 return;
               }
             }
@@ -149,7 +223,7 @@ export const CccdScannerTab: React.FC<CccdScannerTabProps> = ({
       });
     } catch {
       setCameraError(
-        'Không thể mở camera (có thể do chưa cấp quyền camera). Bạn có thể chuyển sang mục "Tải ảnh CCCD" để chụp hoặc chọn ảnh có sẵn.'
+        'Không thể mở camera (có thể do chưa cấp quyền camera). Bạn có thể chuyển sang mục "Tải ảnh CCCD".'
       );
     }
   };
@@ -161,17 +235,16 @@ export const CccdScannerTab: React.FC<CccdScannerTabProps> = ({
     setImageProcessing(true);
 
     if (imagePreview) URL.revokeObjectURL(imagePreview);
-    const previewUrl = URL.createObjectURL(file);
-    setImagePreview(previewUrl);
+    setImagePreview(URL.createObjectURL(file));
 
     try {
-      const rawQr = await decodeQrFromImageFile(file);
+      const rawQr = await decodeQrFromImageFile(file, config.qrDecodeProfile);
       if (rawQr) {
-        applyQrString(rawQr, 'ảnh chụp CCCD');
+        await applyQrString(rawQr, `ảnh CCCD (mức ${config.qrDecodeProfile})`);
       } else {
         setFeedback({
           type: 'warning',
-          text: 'Chưa nhận diện được mã QR trên ảnh. Mẹo: Chụp cận cảnh hơn vào góc trên bên phải mặt trước CCCD (đủ sáng, không bị lóa đèn) hoặc dùng chế độ "Giải mã MRZ mặt sau".',
+          text: 'Chưa nhận diện được mã QR trên ảnh. Mẹo: Bật mức giải mã "Chuyên sâu" trong Cấu hình xử lý, chụp gần góc phải trên thẻ hơn, hoặc dùng mục "MRZ mặt sau".',
         });
       }
     } catch (err) {
@@ -185,7 +258,116 @@ export const CccdScannerTab: React.FC<CccdScannerTabProps> = ({
     }
   };
 
-  const handleParseMrz = () => {
+  const handleBatchImages = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    if (files.length === 0) return;
+    setFeedback(null);
+    setBatchResults([]);
+    const results: BatchItemResult[] = [];
+
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      setBatchProgress(`Đang xử lý ảnh ${i + 1}/${files.length}: ${f.name}...`);
+      try {
+        const rawQr = await decodeQrFromImageFile(f, config.qrDecodeProfile);
+        if (!rawQr) {
+          results.push({ fileName: f.name, ok: false, error: 'Không tìm thấy mã QR' });
+          continue;
+        }
+        const parsedQr = parseCccdQr(rawQr);
+        if (!parsedQr) {
+          results.push({ fileName: f.name, ok: false, error: 'QR không đúng định dạng CCCD' });
+          continue;
+        }
+        results.push({
+          fileName: f.name,
+          ok: true,
+          data: processCccdWithConfig(parsedQr, config),
+        });
+      } catch {
+        results.push({ fileName: f.name, ok: false, error: 'Lỗi đọc tệp ảnh' });
+      }
+      setBatchResults([...results]);
+    }
+
+    setBatchProgress('');
+    const successCount = results.filter((r) => r.ok).length;
+    if (successCount > 0) {
+      triggerScanFeedback(config.beepOnScan);
+      const firstOk = results.find((r) => r.ok && r.data)?.data;
+      if (firstOk) setParsed(firstOk);
+    }
+    setFeedback({
+      type: successCount > 0 ? 'success' : 'warning',
+      text: `Hoàn tất xử lý hàng loạt: đọc thành công ${successCount}/${files.length} ảnh CCCD.`,
+    });
+    if (batchInputRef.current) batchInputRef.current.value = '';
+  };
+
+  const handleDualFrontFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImageProcessing(true);
+    setFeedback(null);
+    try {
+      const rawQr = await decodeQrFromImageFile(file, config.qrDecodeProfile);
+      const parsedFront = rawQr ? parseCccdQr(rawQr) : null;
+      if (!parsedFront) {
+        setFeedback({
+          type: 'warning',
+          text: 'Chưa đọc được QR mặt trước trên ảnh. Hãy thử chụp rõ góc phải trên thẻ.',
+        });
+      } else {
+        const processed = processCccdWithConfig(parsedFront, config);
+        setDualFront(processed);
+        setFeedback({
+          type: 'info',
+          text: `Đã xong Mặt trước (${processed.fullName}). Tiếp tục nhập 3 dòng MRZ mặt sau rồi bấm Gộp 2 mặt.`,
+        });
+      }
+    } finally {
+      setImageProcessing(false);
+      if (dualFileInputRef.current) dualFileInputRef.current.value = '';
+    }
+  };
+
+  const handleCombineDual = async () => {
+    setFeedback(null);
+    const back = parseCccdMrz(dualMrzText);
+    if (!dualFront && !back) {
+      setFeedback({
+        type: 'danger',
+        text: 'Vui lòng nạp ít nhất ảnh QR mặt trước và 3 dòng MRZ mặt sau.',
+      });
+      return;
+    }
+    if (!dualFront && back) {
+      await finalizeParsedResult(back, 'MRZ mặt sau');
+      return;
+    }
+    if (dualFront && !back) {
+      setFeedback({
+        type: 'warning',
+        text: 'Dòng MRZ mặt sau chưa hợp lệ. Kiểm tra lại 3 dòng bắt đầu bằng IDVNM...',
+      });
+      return;
+    }
+    const { combined, crossWarnings } = combineFrontAndBackCccd(dualFront!, back!, config);
+    setParsed(combined);
+    triggerScanFeedback(config.beepOnScan);
+    setFeedback({
+      type: crossWarnings.length > 0 ? 'warning' : 'success',
+      text:
+        crossWarnings.length > 0
+          ? 'Đã gộp 2 mặt CCCD nhưng phát hiện thông tin không khớp giữa mặt trước & mặt sau!'
+          : 'Đã gộp 2 mặt CCCD thành công — Số CCCD, Ngày sinh & Giới tính khớp hoàn toàn!',
+    });
+    if (config.autoSaveOnScan && !isRemoteMode) {
+      await onSaveRecord(combined, note);
+    }
+  };
+
+  const handleParseMrz = async () => {
     setFeedback(null);
     const res = parseCccdMrz(mrzInput);
     if (!res) {
@@ -195,19 +377,36 @@ export const CccdScannerTab: React.FC<CccdScannerTabProps> = ({
       });
       return;
     }
-    setParsed(res);
-    setFeedback({
-      type: res.mrzCheckValid ? 'success' : 'warning',
-      text: res.mrzCheckValid
-        ? 'Đã giải mã dòng MRZ mặt sau CCCD thành công (chữ số kiểm tra hợp lệ).'
-        : 'Đã giải mã MRZ nhưng chữ số kiểm tra có sai lệch nhỏ — vui lòng đối chiếu lại ký tự nhập.',
-    });
+    await finalizeParsedResult(res, 'MRZ mặt sau');
   };
 
-  const handleParsePaste = () => {
-    setFeedback(null);
-    applyQrString(pasteInput, 'chuỗi QR đã dán');
+  const handleManualApply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!manualForm.cccdNumber.trim() && !manualForm.fullName.trim()) {
+      setFeedback({ type: 'danger', text: 'Vui lòng nhập ít nhất Số CCCD hoặc Họ và tên.' });
+      return;
+    }
+    const manualParsed: ParsedCccdData = {
+      sourceType: 'CCCD_MANUAL',
+      cccdNumber: manualForm.cccdNumber.trim(),
+      oldIdNumber: manualForm.oldIdNumber.trim(),
+      fullName: manualForm.fullName.trim(),
+      dateOfBirth: manualForm.dateOfBirth.trim(),
+      gender: manualForm.gender,
+      address: manualForm.address.trim(),
+      issueDate: manualForm.issueDate.trim(),
+      expiryDate: manualForm.expiryDate.trim(),
+      nationality: 'Việt Nam',
+      rawContent: JSON.stringify(manualForm),
+    };
+    await finalizeParsedResult(manualParsed, 'nhập thủ công & xác thực');
   };
+
+  const manualCheck = analyzeCccdStructure(
+    manualForm.cccdNumber,
+    manualForm.dateOfBirth,
+    manualForm.gender
+  );
 
   const handleCopyText = async () => {
     if (!parsed) return;
@@ -218,11 +417,22 @@ export const CccdScannerTab: React.FC<CccdScannerTabProps> = ({
 
   const handleSubmit = async () => {
     if (!parsed) return;
+    if (requireNote && !note.trim()) {
+      setFeedback({
+        type: 'danger',
+        text: 'Phiên này yêu cầu nhập ghi chú hoặc số điện thoại liên hệ trước khi gửi.',
+      });
+      return;
+    }
     const ok = await onSaveRecord(parsed, note);
     if (ok && !isRemoteMode) {
       setNote('');
     }
   };
+
+  const successfulBatchItems = batchResults
+    .filter((r): r is BatchItemResult & { data: ParsedCccdData } => r.ok && Boolean(r.data))
+    .map((r) => r.data);
 
   return (
     <div className="grid-2">
@@ -233,7 +443,8 @@ export const CccdScannerTab: React.FC<CccdScannerTabProps> = ({
               <QrCode size={19} /> Đọc thông tin CCCD
             </h2>
             <p className="card-desc">
-              Chọn tải ảnh CCCD, quét camera trực tiếp hoặc giải mã dòng MRZ mặt sau.
+              Mức giải mã ảnh: <strong>{config.qrDecodeProfile}</strong>
+              {config.autoSaveOnScan && !isRemoteMode ? ' • Tự động lưu: Bật' : ''}
             </p>
           </div>
           {!isRemoteMode && (
@@ -242,7 +453,7 @@ export const CccdScannerTab: React.FC<CccdScannerTabProps> = ({
               className="btn btn-soft btn-sm"
               onClick={() => {
                 setPasteInput(SAMPLE_CCCD_QR);
-                applyQrString(SAMPLE_CCCD_QR, 'dữ liệu CCCD mẫu');
+                void applyQrString(SAMPLE_CCCD_QR, 'dữ liệu CCCD mẫu');
               }}
             >
               <Sparkles size={14} /> Dùng thử mẫu
@@ -250,42 +461,62 @@ export const CccdScannerTab: React.FC<CccdScannerTabProps> = ({
           )}
         </div>
 
-        <div className="pill-group" role="tablist" aria-label="Phương thức đọc CCCD">
+        <div className="pill-group" role="tablist" aria-label="Chế độ đọc CCCD">
           <button
             type="button"
             className={`pill-btn ${mode === 'upload' ? 'active' : ''}`}
             onClick={() => setMode('upload')}
           >
-            <FileImage size={15} /> Tải ảnh CCCD
+            <FileImage size={14} /> Tải ảnh
           </button>
+          <button
+            type="button"
+            className={`pill-btn ${mode === 'dual' ? 'active' : ''}`}
+            onClick={() => setMode('dual')}
+          >
+            <Layers size={14} /> Gộp 2 mặt
+          </button>
+          {!isRemoteMode && (
+            <button
+              type="button"
+              className={`pill-btn ${mode === 'batch' ? 'active' : ''}`}
+              onClick={() => setMode('batch')}
+            >
+              <Images size={14} /> Quét hàng loạt
+            </button>
+          )}
           <button
             type="button"
             className={`pill-btn ${mode === 'camera' ? 'active' : ''}`}
             onClick={() => setMode('camera')}
           >
-            <Camera size={15} /> Quét Camera
+            <Camera size={14} /> Camera
           </button>
           <button
             type="button"
             className={`pill-btn ${mode === 'mrz' ? 'active' : ''}`}
             onClick={() => setMode('mrz')}
           >
-            <FileText size={15} /> MRZ mặt sau
+            <FileText size={14} /> MRZ
           </button>
           <button
             type="button"
             className={`pill-btn ${mode === 'paste' ? 'active' : ''}`}
             onClick={() => setMode('paste')}
           >
-            <QrCode size={15} /> Dán chuỗi QR
+            <QrCode size={14} /> Dán QR
+          </button>
+          <button
+            type="button"
+            className={`pill-btn ${mode === 'manual' ? 'active' : ''}`}
+            onClick={() => setMode('manual')}
+          >
+            <PenSquare size={14} /> Nhập &amp; Kiểm tra
           </button>
         </div>
 
         {feedback && (
-          <div
-            className={`alert alert-${feedback.type}`}
-            role="alert"
-          >
+          <div className={`alert alert-${feedback.type}`} role="alert">
             {feedback.type === 'success' ? (
               <CheckCircle2 size={17} style={{ flexShrink: 0, marginTop: 1 }} />
             ) : (
@@ -308,10 +539,12 @@ export const CccdScannerTab: React.FC<CccdScannerTabProps> = ({
             <label htmlFor="cccd-image-upload" className="dropzone" style={{ display: 'block' }}>
               <FileImage size={34} color="#1d4ed8" style={{ marginBottom: 8 }} />
               <div style={{ fontWeight: 700, fontSize: 15 }}>
-                {imageProcessing ? 'Đang quét & giải mã mã QR trên ảnh...' : 'Chọn hoặc chụp ảnh mặt trước CCCD'}
+                {imageProcessing
+                  ? 'Đang quét & giải mã mã QR trên ảnh...'
+                  : 'Chọn hoặc chụp ảnh mặt trước CCCD'}
               </div>
               <p style={{ margin: '6px 0 0', fontSize: 13, color: '#64748b' }}>
-                Hệ thống tự động quét đa vùng (ưu tiên góc phải trên thẻ CCCD) và xử lý hoàn toàn trên thiết bị của bạn.
+                Tự động quét đa vùng theo hồ sơ xử lý &ldquo;{config.qrDecodeProfile}&rdquo; ngay trên thiết bị của bạn.
               </p>
             </label>
             {imagePreview && (
@@ -330,6 +563,136 @@ export const CccdScannerTab: React.FC<CccdScannerTabProps> = ({
                 />
               </div>
             )}
+          </div>
+        )}
+
+        {mode === 'batch' && (
+          <div>
+            <input
+              ref={batchInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              onChange={handleBatchImages}
+              style={{ display: 'none' }}
+              id="cccd-batch-upload"
+            />
+            <label htmlFor="cccd-batch-upload" className="dropzone" style={{ display: 'block' }}>
+              <Images size={34} color="#1d4ed8" style={{ marginBottom: 8 }} />
+              <div style={{ fontWeight: 700, fontSize: 15 }}>
+                {batchProgress || 'Chọn nhiều ảnh mặt trước CCCD cùng lúc (hàng loạt)'}
+              </div>
+              <p style={{ margin: '6px 0 0', fontSize: 13, color: '#64748b' }}>
+                Hệ thống tự giải mã từng ảnh, chuẩn hóa tên/địa chỉ và cho phép lưu toàn bộ chỉ bằng 1 nút bấm.
+              </p>
+            </label>
+
+            {batchResults.length > 0 && (
+              <div>
+                <div className="batch-list">
+                  {batchResults.map((item, idx) => (
+                    <div
+                      key={`${item.fileName}-${idx}`}
+                      className="batch-item"
+                      style={{ cursor: item.data ? 'pointer' : 'default' }}
+                      onClick={() => item.data && setParsed(item.data)}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontWeight: 600 }}>
+                          {item.data ? `${item.data.fullName} (${item.data.cccdNumber})` : item.fileName}
+                        </div>
+                        <div style={{ fontSize: 12, color: '#64748b' }}>
+                          {item.ok ? item.fileName : item.error}
+                        </div>
+                      </div>
+                      <span className={`badge ${item.ok ? 'badge-green' : 'badge-amber'}`}>
+                        {item.ok ? 'OK' : 'Lỗi'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                {onSaveBatch && successfulBatchItems.length > 0 && (
+                  <div className="btn-row" style={{ marginTop: 12 }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={saving}
+                      onClick={async () => {
+                        const savedCount = await onSaveBatch(successfulBatchItems, note);
+                        if (savedCount > 0) {
+                          setFeedback({
+                            type: 'success',
+                            text: `Đã lưu thành công ${savedCount}/${successfulBatchItems.length} hồ sơ CCCD vào danh sách.`,
+                          });
+                        }
+                      }}
+                    >
+                      <Save size={16} /> Lưu tất cả {successfulBatchItems.length} hồ sơ hợp lệ
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {mode === 'dual' && (
+          <div>
+            <div className="step-box">
+              <div className="step-box-title">
+                <span>Bước 1: Mặt trước (QR lấy Địa chỉ &amp; Ngày cấp)</span>
+                {dualFront && <span className="badge badge-green">Đã đọc</span>}
+              </div>
+              <input
+                ref={dualFileInputRef}
+                type="file"
+                accept="image/*"
+                onChange={handleDualFrontFile}
+                style={{ display: 'none' }}
+                id="cccd-dual-front"
+              />
+              <div className="btn-row">
+                <label htmlFor="cccd-dual-front" className="btn btn-secondary btn-sm">
+                  <FileImage size={15} /> {imageProcessing ? 'Đang đọc...' : 'Tải ảnh mặt trước'}
+                </label>
+                {!isRemoteMode && (
+                  <button
+                    type="button"
+                    className="btn btn-soft btn-sm"
+                    onClick={() => {
+                      const f = parseCccdQr(SAMPLE_CCCD_QR);
+                      if (f) setDualFront(processCccdWithConfig(f, config));
+                      setDualMrzText(SAMPLE_CCCD_MRZ);
+                    }}
+                  >
+                    Nạp mẫu 2 mặt
+                  </button>
+                )}
+              </div>
+              {dualFront && (
+                <div style={{ fontSize: 12, color: '#334155', marginTop: 8 }}>
+                  <strong>{dualFront.fullName}</strong> — CCCD <span className="mono">{dualFront.cccdNumber}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="step-box">
+              <div className="step-box-title">
+                <span>Bước 2: Mặt sau (3 dòng MRZ lấy Ngày hết hạn &amp; Kiểm tra chéo)</span>
+              </div>
+              <textarea
+                className="textarea mono"
+                rows={3}
+                value={dualMrzText}
+                onChange={(e) => setDualMrzText(e.target.value)}
+                placeholder={'IDVNM0950012342079095001234<<<\n9508153M3508154VNM<<<<<<<<<<<8\nNGUYEN<<VAN<AN<<<<<<<<<<<<<<<<'}
+              />
+            </div>
+
+            <button type="button" className="btn btn-primary" onClick={handleCombineDual}>
+              <Layers size={16} /> Gộp 2 mặt &amp; Kiểm tra chéo
+            </button>
           </div>
         )}
 
@@ -393,10 +756,7 @@ export const CccdScannerTab: React.FC<CccdScannerTabProps> = ({
                   onClick={() => {
                     setMrzInput(SAMPLE_CCCD_MRZ);
                     const res = parseCccdMrz(SAMPLE_CCCD_MRZ);
-                    if (res) {
-                      setParsed(res);
-                      setFeedback({ type: 'success', text: 'Đã nạp và giải mã MRZ mẫu.' });
-                    }
+                    if (res) void finalizeParsedResult(res, 'MRZ mẫu');
                   }}
                 >
                   Nạp MRZ mẫu
@@ -419,10 +779,111 @@ export const CccdScannerTab: React.FC<CccdScannerTabProps> = ({
                 placeholder="079095001234|025123456|NGUYỄN VĂN AN|15081995|Nam|123 Nguyễn Huệ...|10052021"
               />
             </div>
-            <button type="button" className="btn btn-primary" onClick={handleParsePaste}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void applyQrString(pasteInput, 'chuỗi QR đã dán')}
+            >
               Phân tích chuỗi QR
             </button>
           </div>
+        )}
+
+        {mode === 'manual' && (
+          <form onSubmit={handleManualApply}>
+            <div className="kv-grid" style={{ marginBottom: 12 }}>
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label htmlFor="m-cccd">Số CCCD (12 chữ số)</label>
+                <input
+                  id="m-cccd"
+                  className="input mono"
+                  maxLength={12}
+                  value={manualForm.cccdNumber}
+                  onChange={(e) => setManualForm({ ...manualForm, cccdNumber: e.target.value })}
+                  placeholder="079095001234"
+                />
+              </div>
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label htmlFor="m-name">Họ và tên</label>
+                <input
+                  id="m-name"
+                  className="input"
+                  value={manualForm.fullName}
+                  onChange={(e) => setManualForm({ ...manualForm, fullName: e.target.value })}
+                  placeholder="Nguyễn Văn An"
+                />
+              </div>
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label htmlFor="m-dob">Ngày sinh (DD/MM/YYYY)</label>
+                <input
+                  id="m-dob"
+                  className="input"
+                  value={manualForm.dateOfBirth}
+                  onChange={(e) => setManualForm({ ...manualForm, dateOfBirth: e.target.value })}
+                  placeholder="15/08/1995"
+                />
+              </div>
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label htmlFor="m-gender">Giới tính</label>
+                <select
+                  id="m-gender"
+                  className="select"
+                  value={manualForm.gender}
+                  onChange={(e) => setManualForm({ ...manualForm, gender: e.target.value })}
+                >
+                  <option value="Nam">Nam</option>
+                  <option value="Nữ">Nữ</option>
+                </select>
+              </div>
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label htmlFor="m-issue">Ngày cấp</label>
+                <input
+                  id="m-issue"
+                  className="input"
+                  value={manualForm.issueDate}
+                  onChange={(e) => setManualForm({ ...manualForm, issueDate: e.target.value })}
+                  placeholder="10/05/2021"
+                />
+              </div>
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label htmlFor="m-exp">Có giá trị đến</label>
+                <input
+                  id="m-exp"
+                  className="input"
+                  value={manualForm.expiryDate}
+                  onChange={(e) => setManualForm({ ...manualForm, expiryDate: e.target.value })}
+                  placeholder="15/08/2035"
+                />
+              </div>
+            </div>
+            <div className="field">
+              <label htmlFor="m-addr">Nơi thường trú</label>
+              <input
+                id="m-addr"
+                className="input"
+                value={manualForm.address}
+                onChange={(e) => setManualForm({ ...manualForm, address: e.target.value })}
+                placeholder="123 Nguyễn Huệ, Quận 1, TP. Hồ Chí Minh"
+              />
+            </div>
+
+            {manualForm.cccdNumber.length === 12 && (
+              <div className={`alert ${manualCheck.isValidFormat ? 'alert-success' : 'alert-warning'}`}>
+                <div>
+                  <strong>Giải mã cấu trúc 12 số:</strong>{' '}
+                  {manualCheck.provinceName || 'Mã tỉnh khác'} • {manualCheck.expectedGender} • Năm sinh{' '}
+                  {manualCheck.expectedBirthYear}
+                  {manualCheck.warnings.length > 0 && (
+                    <div style={{ marginTop: 4 }}>{manualCheck.warnings.join(' ')}</div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <button type="submit" className="btn btn-primary">
+              Chuẩn hóa &amp; Đưa sang kết quả
+            </button>
+          </form>
         )}
       </div>
 
@@ -431,11 +892,18 @@ export const CccdScannerTab: React.FC<CccdScannerTabProps> = ({
         <div className="card-header">
           <div>
             <h2 className="card-title">Kết quả trích xuất</h2>
-            <p className="card-desc">Kiểm tra lại thông tin trước khi lưu hoặc gửi đi.</p>
+            <p className="card-desc">Đã áp dụng bộ chuẩn hóa &amp; kiểm tra chéo theo cấu hình xử lý.</p>
           </div>
           {parsed && (
             <span className="badge badge-green">
-              <CheckCircle2 size={13} /> {parsed.sourceType === 'CCCD_MRZ' ? 'MRZ' : 'QR CCCD'}
+              <CheckCircle2 size={13} />{' '}
+              {parsed.sourceType === 'CCCD_COMBINED'
+                ? 'Gộp 2 mặt'
+                : parsed.sourceType === 'CCCD_MRZ'
+                  ? 'MRZ'
+                  : parsed.sourceType === 'CCCD_MANUAL'
+                    ? 'Xác thực tay'
+                    : 'QR CCCD'}
             </span>
           )}
         </div>
@@ -445,11 +913,25 @@ export const CccdScannerTab: React.FC<CccdScannerTabProps> = ({
             <QrCode size={40} style={{ opacity: 0.3, marginBottom: 10 }} />
             <div style={{ fontWeight: 600, color: '#334155' }}>Chưa có dữ liệu CCCD</div>
             <p style={{ fontSize: 13, marginTop: 6 }}>
-              Hãy chọn ảnh chụp mặt trước CCCD, bật camera quét mã QR, hoặc nhập 3 dòng MRZ ở khung bên trái.
+              Chọn một chế độ ở khung bên trái (Tải ảnh, Gộp 2 mặt, Quét hàng loạt, Camera hoặc MRZ).
             </p>
           </div>
         ) : (
           <div>
+            {parsed.structureWarnings && parsed.structureWarnings.length > 0 && (
+              <div className="alert alert-warning" role="alert">
+                <AlertCircle size={17} style={{ flexShrink: 0, marginTop: 1 }} />
+                <div>
+                  <strong>Cảnh báo kiểm tra chéo:</strong>
+                  <ul style={{ margin: '4px 0 0 16px', padding: 0 }}>
+                    {parsed.structureWarnings.map((w, i) => (
+                      <li key={i}>{w}</li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            )}
+
             <div className="cccd-card">
               <div className="cccd-card-top">
                 <span className="cccd-country">Cộng hòa Xã hội Chủ nghĩa Việt Nam</span>
@@ -502,15 +984,24 @@ export const CccdScannerTab: React.FC<CccdScannerTabProps> = ({
             </div>
 
             <div className="field">
-              <label htmlFor="cccd-note">Ghi chú kèm theo (tùy chọn)</label>
+              <label htmlFor="cccd-note">
+                {requireNote
+                  ? 'Ghi chú / Số điện thoại liên hệ (bắt buộc)'
+                  : 'Ghi chú kèm theo (tùy chọn)'}
+              </label>
               <input
                 id="cccd-note"
                 type="text"
                 className="input"
                 maxLength={500}
+                required={requireNote}
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
-                placeholder="Ví dụ: Hồ sơ hợp đồng tháng 12, số điện thoại liên hệ..."
+                placeholder={
+                  requireNote
+                    ? 'Nhập số điện thoại hoặc ghi chú theo yêu cầu phiên...'
+                    : 'Ví dụ: Hồ sơ hợp đồng tháng 12, số điện thoại liên hệ...'
+                }
               />
             </div>
 

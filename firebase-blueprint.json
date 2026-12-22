@@ -2,7 +2,7 @@
   "entities": {
     "ScanRecord": {
       "title": "ScanRecord",
-      "description": "A saved CCCD (QR/MRZ/Remote) or NFC scan record owned by a user.",
+      "description": "A saved CCCD (QR/MRZ/Combined/Manual/Remote) or NFC scan record owned by a user.",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -13,7 +13,7 @@
         "sourceType": {
           "type": "string",
           "description": "Origin of the scan record",
-          "pattern": "^(CCCD_QR|CCCD_MRZ|NFC_READ|NFC_WRITE|REMOTE_SESSION)$"
+          "pattern": "^(CCCD_QR|CCCD_MRZ|CCCD_COMBINED|CCCD_MANUAL|NFC_READ|NFC_WRITE|REMOTE_SESSION)$"
         },
         "cccdNumber": {
           "type": "string",
@@ -121,6 +121,15 @@
           "description": "Current session lifecycle state",
           "pattern": "^(open|completed|closed)$"
         },
+        "allowedMode": {
+          "type": "string",
+          "description": "Remote capture mode enabled for this link",
+          "pattern": "^(all|cccd_qr|cccd_full|nfc_remote)$"
+        },
+        "requireNote": {
+          "type": "boolean",
+          "description": "Whether remote submitters must include a note or phone number"
+        },
         "tokenHash": {
           "type": "string",
           "description": "SHA-256 hex digest of the remote submission secret token",
@@ -153,6 +162,101 @@
         "createdAt",
         "expiresAt"
       ]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "Per-user processing pipeline, scanner modes, deduplication, and export preferences.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID matching document ID",
+          "maxLength": 128
+        },
+        "qrDecodeProfile": {
+          "type": "string",
+          "description": "QR image processing depth",
+          "pattern": "^(fast|balanced|deep)$"
+        },
+        "autoSaveOnScan": {
+          "type": "boolean",
+          "description": "Automatically save records upon successful scan"
+        },
+        "beepOnScan": {
+          "type": "boolean",
+          "description": "Play audio beep and vibration feedback on scan"
+        },
+        "uppercaseName": {
+          "type": "boolean",
+          "description": "Normalize full names to uppercase"
+        },
+        "normalizeAddress": {
+          "type": "boolean",
+          "description": "Trim extra spaces and tidy commas in address"
+        },
+        "validateCccdStructure": {
+          "type": "boolean",
+          "description": "Cross-validate 12-digit CCCD province, gender/century, and birth year"
+        },
+        "deduplicateMode": {
+          "type": "string",
+          "description": "Duplicate handling for matching CCCD number or NFC UID",
+          "pattern": "^(allow|warn|skip)$"
+        },
+        "nfcContinuousMode": {
+          "type": "boolean",
+          "description": "Keep NFC reader active across consecutive tag scans"
+        },
+        "defaultSessionMaxSub": {
+          "type": "integer",
+          "description": "Default max submissions when creating a remote link (1..20)"
+        },
+        "defaultSessionHours": {
+          "type": "integer",
+          "description": "Default link lifetime in hours (1..168)"
+        },
+        "defaultNotePrefix": {
+          "type": "string",
+          "description": "Optional prefix automatically prepended to saved record notes",
+          "maxLength": 80
+        },
+        "exportDateFormat": {
+          "type": "string",
+          "description": "Date format used in CSV and JSON exports",
+          "pattern": "^(DD/MM/YYYY|YYYY-MM-DD)$"
+        },
+        "maskSensitiveOnExport": {
+          "type": "boolean",
+          "description": "Mask middle digits of CCCD when exporting reports"
+        },
+        "csvDelimiter": {
+          "type": "string",
+          "description": "Column separator for CSV exports",
+          "pattern": "^(,|;)$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "Firestore server timestamp when settings were last saved"
+        }
+      },
+      "required": [
+        "ownerId",
+        "qrDecodeProfile",
+        "autoSaveOnScan",
+        "beepOnScan",
+        "uppercaseName",
+        "normalizeAddress",
+        "validateCccdStructure",
+        "deduplicateMode",
+        "nfcContinuousMode",
+        "defaultSessionMaxSub",
+        "defaultSessionHours",
+        "defaultNotePrefix",
+        "exportDateFormat",
+        "maskSensitiveOnExport",
+        "csvDelimiter",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -163,6 +267,10 @@
     "/remoteSessions/{sessionId}": {
       "schema": "RemoteSession",
       "description": "Server-owned remote CCCD collection sessions readable only by the owner"
+    },
+    "/userSettings/{userId}": {
+      "schema": "UserSettings",
+      "description": "Owner-scoped processing configuration and scanner preferences"
     }
   }
 }

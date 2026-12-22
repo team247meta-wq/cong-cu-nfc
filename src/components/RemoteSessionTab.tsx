@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { User } from 'firebase/auth';
 import QRCode from 'qrcode';
 import {
   AlertCircle,
   CheckCircle2,
   ClipboardCopy,
+  Code2,
   Link2,
   Lock,
   Plus,
@@ -12,35 +13,54 @@ import {
   Send,
   XCircle,
 } from 'lucide-react';
-import type { RemoteSession } from '../types';
+import type { ProcessingConfig, RemoteCaptureMode, RemoteSession } from '../types';
 
 interface RemoteSessionTabProps {
   user: User | null;
   sessions: RemoteSession[];
+  config: ProcessingConfig;
   onRequireSignIn: () => Promise<User | null>;
 }
 
 interface NewlyCreatedLink {
   sessionId: string;
+  submitToken: string;
   title: string;
+  allowedMode: RemoteCaptureMode;
   url: string;
   qrDataUrl: string;
   expiresAt: string;
 }
 
+const MODE_LABELS: Record<RemoteCaptureMode, string> = {
+  all: 'Đa chế độ (CCCD + NFC)',
+  cccd_qr: 'CCCD nhanh (Ảnh / QR)',
+  cccd_full: 'Gộp 2 mặt (QR + MRZ)',
+  nfc_remote: 'Chạm thẻ NFC từ xa',
+};
+
 export const RemoteSessionTab: React.FC<RemoteSessionTabProps> = ({
   user,
   sessions,
+  config,
   onRequireSignIn,
 }) => {
   const [title, setTitle] = useState('');
-  const [maxSubmissions, setMaxSubmissions] = useState(1);
-  const [expiresInHours, setExpiresInHours] = useState(24);
+  const [allowedMode, setAllowedMode] = useState<RemoteCaptureMode>('all');
+  const [maxSubmissions, setMaxSubmissions] = useState(config.defaultSessionMaxSub);
+  const [expiresInHours, setExpiresInHours] = useState(config.defaultSessionHours);
+  const [requireNote, setRequireNote] = useState(false);
   const [creating, setCreating] = useState(false);
   const [closingId, setClosingId] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [createdLink, setCreatedLink] = useState<NewlyCreatedLink | null>(null);
   const [copied, setCopied] = useState(false);
+  const [showApiSnippet, setShowApiSnippet] = useState(false);
+
+  useEffect(() => {
+    setMaxSubmissions(config.defaultSessionMaxSub);
+    setExpiresInHours(config.defaultSessionHours);
+  }, [config.defaultSessionMaxSub, config.defaultSessionHours]);
 
   const handleCreateSession = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -63,8 +83,10 @@ export const RemoteSessionTab: React.FC<RemoteSessionTabProps> = ({
         },
         body: JSON.stringify({
           title: title.trim() || 'Thu thập thông tin CCCD từ xa',
+          allowedMode,
           maxSubmissions,
           expiresInHours,
+          requireNote,
         }),
       });
       const data = await resp.json();
@@ -84,7 +106,9 @@ export const RemoteSessionTab: React.FC<RemoteSessionTabProps> = ({
 
       setCreatedLink({
         sessionId: data.sessionId,
+        submitToken: data.submitToken,
         title: data.title,
+        allowedMode: data.allowedMode || allowedMode,
         url: shareUrl,
         qrDataUrl,
         expiresAt: data.expiresAt,
@@ -126,16 +150,20 @@ export const RemoteSessionTab: React.FC<RemoteSessionTabProps> = ({
     setTimeout(() => setCopied(false), 2000);
   };
 
+  const apiEndpoint = createdLink
+    ? `${window.location.origin}/api/sessions/${createdLink.sessionId}/submit`
+    : '';
+
   return (
     <div className="grid-2">
       <div className="card">
         <div className="card-header">
           <div>
             <h2 className="card-title">
-              <Send size={19} /> Gửi link đọc CCCD từ xa
+              <Send size={19} /> Trung tâm Xử lý &amp; Thu thập Từ xa
             </h2>
             <p className="card-desc">
-              Tạo liên kết bảo mật có thời hạn để gửi cho người ở xa tự quét QR / chụp ảnh CCCD. Kết quả sẽ tự động đồng bộ về mục Hồ sơ của bạn.
+              Chọn chế độ quét phù hợp cho đầu xa. Khi dữ liệu gửi về, máy chủ tự động chuẩn hóa &amp; áp dụng quy tắc từ tab Cấu hình xử lý.
             </p>
           </div>
         </div>
@@ -149,7 +177,7 @@ export const RemoteSessionTab: React.FC<RemoteSessionTabProps> = ({
 
         <form onSubmit={handleCreateSession}>
           <div className="field">
-            <label htmlFor="session-title">Tên phiên / Tên người cần thu thập</label>
+            <label htmlFor="session-title">Tên phiên / Đối tượng thu thập</label>
             <input
               id="session-title"
               type="text"
@@ -157,11 +185,26 @@ export const RemoteSessionTab: React.FC<RemoteSessionTabProps> = ({
               maxLength={120}
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="Ví dụ: Hồ sơ anh Nguyễn Văn A - Hợp đồng thuê nhà"
+              placeholder="Ví dụ: Hồ sơ anh Nguyễn Văn A — Quầy giao dịch từ xa"
             />
           </div>
 
-          <div className="kv-grid" style={{ marginBottom: 14 }}>
+          <div className="field">
+            <label htmlFor="session-mode">Chế độ xử lý cho người ở xa</label>
+            <select
+              id="session-mode"
+              className="select"
+              value={allowedMode}
+              onChange={(e) => setAllowedMode(e.target.value as RemoteCaptureMode)}
+            >
+              <option value="all">Đa chế độ — Cho phép quét CCCD (Ảnh/QR/2 mặt/MRZ) &amp; chạm NFC</option>
+              <option value="cccd_qr">CCCD nhanh — Chỉ tải ảnh hoặc quét QR mặt trước</option>
+              <option value="cccd_full">Gộp 2 mặt CCCD — Mặt trước QR + Mặt sau MRZ (lấy đủ ngày hết hạn)</option>
+              <option value="nfc_remote">Chạm thẻ NFC từ xa — Dành cho nhân viên/người cầm thẻ Android</option>
+            </select>
+          </div>
+
+          <div className="kv-grid" style={{ marginBottom: 12 }}>
             <div className="field" style={{ marginBottom: 0 }}>
               <label htmlFor="session-max">Số lượt gửi tối đa</label>
               <select
@@ -174,6 +217,7 @@ export const RemoteSessionTab: React.FC<RemoteSessionTabProps> = ({
                 <option value={3}>3 lượt</option>
                 <option value={5}>5 lượt</option>
                 <option value={10}>10 lượt</option>
+                <option value={20}>20 lượt (Quầy xử lý từ xa)</option>
               </select>
             </div>
 
@@ -189,12 +233,27 @@ export const RemoteSessionTab: React.FC<RemoteSessionTabProps> = ({
                 <option value={12}>12 giờ</option>
                 <option value={24}>24 giờ</option>
                 <option value={72}>3 ngày</option>
+                <option value={168}>7 ngày</option>
               </select>
             </div>
           </div>
 
+          <label className="toggle-row" style={{ marginBottom: 12 }}>
+            <div>
+              <div className="toggle-title">Bắt buộc nhập ghi chú / số điện thoại khi gửi</div>
+              <div className="toggle-desc">
+                Giúp bạn đối chiếu người gửi khi một link cho phép nhiều lượt gửi.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={requireNote}
+              onChange={(e) => setRequireNote(e.target.checked)}
+            />
+          </label>
+
           <button type="submit" className="btn btn-primary" disabled={creating}>
-            <Plus size={16} /> {creating ? 'Đang tạo liên kết...' : 'Tạo liên kết thu thập từ xa'}
+            <Plus size={16} /> {creating ? 'Đang tạo liên kết...' : 'Tạo liên kết xử lý từ xa'}
           </button>
         </form>
 
@@ -203,7 +262,7 @@ export const RemoteSessionTab: React.FC<RemoteSessionTabProps> = ({
             <div className="alert alert-success">
               <CheckCircle2 size={17} style={{ flexShrink: 0, marginTop: 1 }} />
               <div>
-                <strong>Đã tạo liên kết thành công!</strong> Hãy sao chép gửi qua Zalo / Messenger ngay — mã bảo mật chỉ hiển thị một lần tại đây.
+                <strong>Đã tạo liên kết ({MODE_LABELS[createdLink.allowedMode]})!</strong> Sao chép gửi ngay qua Zalo / Messenger — mã bảo mật chỉ hiển thị 1 lần tại đây.
               </div>
             </div>
 
@@ -223,13 +282,44 @@ export const RemoteSessionTab: React.FC<RemoteSessionTabProps> = ({
               <img
                 src={createdLink.qrDataUrl}
                 alt="Mã QR liên kết thu thập CCCD"
-                width={180}
-                height={180}
+                width={176}
+                height={176}
               />
               <div style={{ fontSize: 12, color: '#64748b', marginTop: 6 }}>
                 <QrCode size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-                Gửi ảnh QR này để người ở xa quét mở nhanh trên điện thoại
+                Gửi ảnh QR này để đầu xa mở nhanh bằng điện thoại
               </div>
+            </div>
+
+            <div style={{ marginTop: 12 }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setShowApiSnippet((v) => !v)}
+              >
+                <Code2 size={14} />{' '}
+                {showApiSnippet ? 'Ẩn cấu hình đẩy API từ thiết bị ngoài' : 'Hiện cấu hình đẩy API (App Android / PC USB)'}
+              </button>
+
+              {showApiSnippet && (
+                <pre className="code-block mono">
+{`POST ${apiEndpoint}
+Content-Type: application/json
+
+{
+  "token": "${createdLink.submitToken}",
+  "data": {
+    "cccdNumber": "079095001234",
+    "fullName": "NGUYỄN VĂN AN",
+    "dateOfBirth": "15/08/1995",
+    "gender": "Nam",
+    "address": "123 Nguyễn Huệ, TP.HCM",
+    "nfcUid": "04:A2:7F:9C:12:4E:80",
+    "note": "Đẩy từ đầu đọc tại quầy"
+  }
+}`}
+                </pre>
+              )}
             </div>
           </div>
         )}
@@ -240,9 +330,9 @@ export const RemoteSessionTab: React.FC<RemoteSessionTabProps> = ({
         <div className="card-header">
           <div>
             <h2 className="card-title">
-              <Lock size={18} /> Các liên kết đã tạo
+              <Lock size={18} /> Các phiên từ xa đang quản lý
             </h2>
-            <p className="card-desc">Theo dõi trạng thái và chủ động khóa liên kết bất cứ lúc nào.</p>
+            <p className="card-desc">Theo dõi lượt nhận trực tiếp và chủ động khóa link ngay khi xong.</p>
           </div>
           <span className="badge badge-slate">{sessions.length} phiên</span>
         </div>
@@ -252,7 +342,7 @@ export const RemoteSessionTab: React.FC<RemoteSessionTabProps> = ({
             <Lock size={36} style={{ opacity: 0.3, marginBottom: 10 }} />
             <div style={{ fontWeight: 600, color: '#334155' }}>Đăng nhập để xem lịch sử liên kết</div>
             <p style={{ fontSize: 13, marginTop: 6 }}>
-              Khi tạo liên kết mới hoặc đăng nhập Google, toàn bộ phiên thu thập từ xa của bạn sẽ hiển thị tại đây.
+              Toàn bộ phiên thu thập từ xa của bạn sẽ hiển thị và tự cập nhật tại đây.
             </p>
           </div>
         ) : sessions.length === 0 ? (
@@ -260,7 +350,7 @@ export const RemoteSessionTab: React.FC<RemoteSessionTabProps> = ({
             <Send size={36} style={{ opacity: 0.3, marginBottom: 10 }} />
             <div style={{ fontWeight: 600, color: '#334155' }}>Chưa có liên kết từ xa nào</div>
             <p style={{ fontSize: 13, marginTop: 6 }}>
-              Tạo liên kết đầu tiên ở khung bên trái để người ở xa có thể gửi thông tin CCCD về cho bạn.
+              Tạo liên kết đầu tiên ở khung bên trái để người ở xa hoặc đầu đọc từ xa gửi dữ liệu về.
             </p>
           </div>
         ) : (
@@ -282,6 +372,7 @@ export const RemoteSessionTab: React.FC<RemoteSessionTabProps> = ({
                   : statusLabel === 'Đã đủ lượt'
                     ? 'badge-blue'
                     : 'badge-slate';
+              const modeLabel = MODE_LABELS[s.allowedMode || 'all'] || 'Đa chế độ';
 
               return (
                 <div key={s.id} className="record-item">
@@ -289,6 +380,9 @@ export const RemoteSessionTab: React.FC<RemoteSessionTabProps> = ({
                     <div>
                       <h3 className="record-title">{s.title}</h3>
                       <div className="record-meta">
+                        <span className="badge badge-blue" style={{ padding: '1px 7px', fontSize: 11 }}>
+                          {modeLabel}
+                        </span>
                         <span>
                           Đã nhận: <strong>{s.submissionCount}/{s.maxSubmissions}</strong>
                         </span>

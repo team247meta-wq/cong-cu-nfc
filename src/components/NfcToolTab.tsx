@@ -1,16 +1,23 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Binary,
   CheckCircle2,
   ClipboardCopy,
   Nfc,
+  PenLine,
   Radio,
+  Repeat,
   Save,
+  Send,
   Sparkles,
   Square,
-  PenLine,
 } from 'lucide-react';
-import type { NfcScanResult } from '../types';
+import {
+  DEFAULT_PROCESSING_CONFIG,
+  type NfcScanResult,
+  type ProcessingConfig,
+} from '../types';
 import {
   createSimulatedNfcReading,
   isWebNfcSupported,
@@ -18,6 +25,9 @@ import {
   writeWebNfcTag,
   type NfcWriteFormat,
 } from '../lib/nfcHelper';
+import { triggerScanFeedback } from '../lib/processingPipeline';
+
+type NfcSubMode = 'read' | 'continuous' | 'write' | 'inspect';
 
 interface NfcToolTabProps {
   onSaveNfc: (
@@ -26,15 +36,31 @@ interface NfcToolTabProps {
     note: string
   ) => Promise<boolean>;
   saving: boolean;
+  config?: ProcessingConfig;
+  isRemoteMode?: boolean;
+  requireNote?: boolean;
 }
 
-export const NfcToolTab: React.FC<NfcToolTabProps> = ({ onSaveNfc, saving }) => {
+export const NfcToolTab: React.FC<NfcToolTabProps> = ({
+  onSaveNfc,
+  saving,
+  config = DEFAULT_PROCESSING_CONFIG,
+  isRemoteMode = false,
+  requireNote = false,
+}) => {
   const supported = isWebNfcSupported();
-  const [subMode, setSubMode] = useState<'read' | 'write'>('read');
+  const [subMode, setSubMode] = useState<NfcSubMode>(
+    config.nfcContinuousMode && !isRemoteMode ? 'continuous' : 'read'
+  );
   const [scanning, setScanning] = useState(false);
   const [nfcResult, setNfcResult] = useState<NfcScanResult | null>(null);
+  const [continuousQueue, setContinuousQueue] = useState<NfcScanResult[]>([]);
+  const [simCounter, setSimCounter] = useState(1);
   const [note, setNote] = useState('');
-  const [statusMsg, setStatusMsg] = useState<{ type: 'info' | 'success' | 'warning' | 'danger'; text: string } | null>(null);
+  const [statusMsg, setStatusMsg] = useState<{
+    type: 'info' | 'success' | 'warning' | 'danger';
+    text: string;
+  } | null>(null);
   const [writeFormat, setWriteFormat] = useState<NfcWriteFormat>('text');
   const [writeContent, setWriteContent] = useState('');
   const [writing, setWriting] = useState(false);
@@ -51,7 +77,39 @@ export const NfcToolTab: React.FC<NfcToolTabProps> = ({ onSaveNfc, saving }) => 
     return () => stopScan();
   }, []);
 
-  const handleStartScan = async () => {
+  const handleIncomingTag = async (result: NfcScanResult, isContinuous: boolean) => {
+    setNfcResult(result);
+    triggerScanFeedback(config.beepOnScan);
+
+    if (isContinuous) {
+      setContinuousQueue((prev) => {
+        const exists = prev.some((item) => item.uid === result.uid);
+        if (exists) {
+          setStatusMsg({
+            type: 'warning',
+            text: `Thẻ UID ${result.uid} đã có trong danh sách quét liên tục.`,
+          });
+          return prev;
+        }
+        setStatusMsg({
+          type: 'success',
+          text: `Đã thêm thẻ UID ${result.uid} vào danh sách liên tục (${prev.length + 1} thẻ).`,
+        });
+        return [result, ...prev];
+      });
+    } else {
+      setStatusMsg({
+        type: 'success',
+        text: `Đã đọc thành công thẻ NFC (UID: ${result.uid}).`,
+      });
+    }
+
+    if (config.autoSaveOnScan && !isRemoteMode) {
+      await onSaveNfc(result, 'NFC_READ', note);
+    }
+  };
+
+  const handleStartScan = async (isContinuous: boolean) => {
     setStatusMsg(null);
     stopScan();
     const ctrl = new AbortController();
@@ -62,11 +120,7 @@ export const NfcToolTab: React.FC<NfcToolTabProps> = ({ onSaveNfc, saving }) => 
       await startWebNfcScan(
         ctrl.signal,
         (result) => {
-          setNfcResult(result);
-          setStatusMsg({
-            type: 'success',
-            text: `Đã đọc thành công thẻ NFC (UID: ${result.uid}).`,
-          });
+          void handleIncomingTag(result, isContinuous);
         },
         (errText) => {
           setStatusMsg({ type: 'danger', text: errText });
@@ -74,7 +128,9 @@ export const NfcToolTab: React.FC<NfcToolTabProps> = ({ onSaveNfc, saving }) => 
       );
       setStatusMsg({
         type: 'info',
-        text: 'Đang chờ chạm thẻ... Hãy áp mặt lưng điện thoại sát vào thẻ NFC.',
+        text: isContinuous
+          ? 'Đang bật Quét liên tục... Chạm từng thẻ NFC vào mặt lưng máy để tự gom danh sách.'
+          : 'Đang chờ chạm thẻ... Hãy áp mặt lưng điện thoại sát vào thẻ NFC.',
       });
     } catch (err) {
       setScanning(false);
@@ -108,6 +164,7 @@ export const NfcToolTab: React.FC<NfcToolTabProps> = ({ onSaveNfc, saving }) => 
         rawContent: writeContent.trim(),
       };
       setNfcResult(writtenResult);
+      triggerScanFeedback(config.beepOnScan);
       setStatusMsg({
         type: 'success',
         text: 'Đã ghi dữ liệu lên thẻ NFC thành công!',
@@ -125,16 +182,51 @@ export const NfcToolTab: React.FC<NfcToolTabProps> = ({ onSaveNfc, saving }) => 
   const fillTemplate = (fmt: NfcWriteFormat) => {
     setWriteFormat(fmt);
     if (fmt === 'text') setWriteContent('Thẻ nhân viên - Mã NV001 - Phòng Kỹ thuật');
-    if (fmt === 'url') setWriteContent('https://example.com/ho-so/NV001');
+    if (fmt === 'url') setWriteContent('https://cong-cu-nfc.cloud.run');
     if (fmt === 'json') {
       setWriteContent(
         JSON.stringify({ id: 'TAG-001', owner: 'Nguyễn Văn A', role: 'Member' }, null, 2)
       );
     }
+    if (fmt === 'wifi') {
+      setWriteContent('WIFI:T:WPA;S:TenWifiVanPhong;P:MatKhau12345;;');
+    }
     if (fmt === 'vcard') {
       setWriteContent(
         'BEGIN:VCARD\nVERSION:3.0\nFN:Nguyen Van A\nTEL:+84901234567\nEMAIL:van.a@example.com\nEND:VCARD'
       );
+    }
+  };
+
+  const handleSaveCurrent = async () => {
+    if (!nfcResult) return;
+    if (requireNote && !note.trim()) {
+      setStatusMsg({
+        type: 'danger',
+        text: 'Phiên này yêu cầu nhập ghi chú hoặc số điện thoại trước khi gửi.',
+      });
+      return;
+    }
+    const ok = await onSaveNfc(
+      nfcResult,
+      subMode === 'write' ? 'NFC_WRITE' : 'NFC_READ',
+      note
+    );
+    if (ok && !isRemoteMode) setNote('');
+  };
+
+  const handleSaveAllContinuous = async () => {
+    let saved = 0;
+    for (const item of continuousQueue) {
+      const ok = await onSaveNfc(item, 'NFC_READ', note);
+      if (ok) saved++;
+    }
+    if (saved > 0) {
+      setStatusMsg({
+        type: 'success',
+        text: `Đã lưu ${saved}/${continuousQueue.length} thẻ NFC vào hồ sơ.`,
+      });
+      setContinuousQueue([]);
     }
   };
 
@@ -144,10 +236,10 @@ export const NfcToolTab: React.FC<NfcToolTabProps> = ({ onSaveNfc, saving }) => 
         <div className="card-header">
           <div>
             <h2 className="card-title">
-              <Nfc size={19} /> Công cụ Đọc & Ghi NFC
+              <Nfc size={19} /> {isRemoteMode ? 'Chạm thẻ NFC & Gửi từ xa' : 'Công cụ Đọc & Ghi NFC'}
             </h2>
             <p className="card-desc">
-              Đọc mã UID, giải mã NDEF (văn bản, URL, JSON, danh bạ) và ghi cấu hình lên thẻ NFC.
+              Đọc đơn lẻ, đọc liên tục nhiều thẻ, phân tích mã Hex/Raw và ghi cấu hình NDEF.
             </p>
           </div>
           <span className={`badge ${supported ? 'badge-green' : 'badge-amber'}`}>
@@ -159,8 +251,8 @@ export const NfcToolTab: React.FC<NfcToolTabProps> = ({ onSaveNfc, saving }) => 
           <div className="alert alert-warning" role="status">
             <AlertCircle size={17} style={{ flexShrink: 0, marginTop: 1 }} />
             <div>
-              <strong>Thiết bị hiện tại chưa bật Web NFC.</strong> Chức năng chạm thẻ trực tiếp trên trình duyệt hoạt động trên <strong>Chrome Android (HTTPS)</strong>.
-              Đối với thẻ CCCD ở xa hoặc máy tính/iPhone, hãy dùng tab <strong>Quét CCCD</strong> hoặc <strong>Link từ xa</strong> — hoặc bấm <em>Mô phỏng đọc thẻ</em> để thử giao diện NFC.
+              <strong>Thiết bị hiện tại chưa bật Web NFC.</strong> Chạm thẻ trực tiếp trên trình duyệt hỗ trợ trên{' '}
+              <strong>Chrome Android (HTTPS)</strong>. Bạn có thể bấm <em>Mô phỏng đọc thẻ</em> để kiểm thử luồng xử lý.
             </div>
           </div>
         )}
@@ -169,19 +261,46 @@ export const NfcToolTab: React.FC<NfcToolTabProps> = ({ onSaveNfc, saving }) => 
           <button
             type="button"
             className={`pill-btn ${subMode === 'read' ? 'active' : ''}`}
-            onClick={() => setSubMode('read')}
-          >
-            <Radio size={15} /> Đọc thẻ NFC
-          </button>
-          <button
-            type="button"
-            className={`pill-btn ${subMode === 'write' ? 'active' : ''}`}
             onClick={() => {
               stopScan();
-              setSubMode('write');
+              setSubMode('read');
             }}
           >
-            <PenLine size={15} /> Ghi / Cấu hình thẻ
+            <Radio size={14} /> Đọc đơn lẻ
+          </button>
+          {!isRemoteMode && (
+            <>
+              <button
+                type="button"
+                className={`pill-btn ${subMode === 'continuous' ? 'active' : ''}`}
+                onClick={() => {
+                  stopScan();
+                  setSubMode('continuous');
+                }}
+              >
+                <Repeat size={14} /> Đọc liên tục
+              </button>
+              <button
+                type="button"
+                className={`pill-btn ${subMode === 'write' ? 'active' : ''}`}
+                onClick={() => {
+                  stopScan();
+                  setSubMode('write');
+                }}
+              >
+                <PenLine size={14} /> Ghi / Cấu hình
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            className={`pill-btn ${subMode === 'inspect' ? 'active' : ''}`}
+            onClick={() => {
+              stopScan();
+              setSubMode('inspect');
+            }}
+          >
+            <Binary size={14} /> Phân tích Hex
           </button>
         </div>
 
@@ -196,7 +315,7 @@ export const NfcToolTab: React.FC<NfcToolTabProps> = ({ onSaveNfc, saving }) => 
           </div>
         )}
 
-        {subMode === 'read' ? (
+        {(subMode === 'read' || subMode === 'continuous') && (
           <div>
             <div className="dropzone" style={{ cursor: 'default', marginBottom: 14 }}>
               <Nfc
@@ -205,10 +324,16 @@ export const NfcToolTab: React.FC<NfcToolTabProps> = ({ onSaveNfc, saving }) => 
                 style={{ marginBottom: 8 }}
               />
               <div style={{ fontWeight: 700, fontSize: 15 }}>
-                {scanning ? 'Đang lắng nghe tín hiệu NFC...' : 'Sẵn sàng đọc thẻ NFC'}
+                {scanning
+                  ? subMode === 'continuous'
+                    ? 'Đang quét liên tục — chạm từng thẻ vào mặt lưng máy...'
+                    : 'Đang lắng nghe tín hiệu NFC...'
+                  : subMode === 'continuous'
+                    ? 'Chế độ đọc liên tục nhiều thẻ NFC (tự lọc trùng UID)'
+                    : 'Sẵn sàng đọc thẻ NFC'}
               </div>
               <p style={{ margin: '6px 0 0', fontSize: 13, color: '#64748b' }}>
-                Hỗ trợ đọc UID thẻ và các bản ghi NDEF (NTAG213/215/216, Mifare Ultralight, thẻ danh thiếp thông minh).
+                Hỗ trợ đọc UID thẻ và các bản ghi NDEF (NTAG213/215/216, Mifare Ultralight, thẻ cấu hình).
               </p>
             </div>
 
@@ -218,9 +343,10 @@ export const NfcToolTab: React.FC<NfcToolTabProps> = ({ onSaveNfc, saving }) => 
                   type="button"
                   className="btn btn-primary"
                   disabled={!supported}
-                  onClick={handleStartScan}
+                  onClick={() => handleStartScan(subMode === 'continuous')}
                 >
-                  <Radio size={16} /> Bắt đầu quét NFC
+                  <Radio size={16} />{' '}
+                  {subMode === 'continuous' ? 'Bắt đầu quét liên tục' : 'Bắt đầu quét NFC'}
                 </button>
               ) : (
                 <button type="button" className="btn btn-danger-soft" onClick={stopScan}>
@@ -232,19 +358,58 @@ export const NfcToolTab: React.FC<NfcToolTabProps> = ({ onSaveNfc, saving }) => 
                 type="button"
                 className="btn btn-soft"
                 onClick={() => {
-                  const sim = createSimulatedNfcReading();
-                  setNfcResult(sim);
-                  setStatusMsg({
-                    type: 'info',
-                    text: 'Đã tải dữ liệu mô phỏng thẻ NFC (chế độ kiểm thử).',
-                  });
+                  const sim = createSimulatedNfcReading(simCounter);
+                  setSimCounter((c) => c + 1);
+                  void handleIncomingTag(sim, subMode === 'continuous');
                 }}
               >
                 <Sparkles size={15} /> Mô phỏng đọc thẻ mẫu
               </button>
             </div>
+
+            {subMode === 'continuous' && continuousQueue.length > 0 && (
+              <div style={{ marginTop: 14 }}>
+                <div className="batch-list">
+                  {continuousQueue.map((item) => (
+                    <div
+                      key={item.uid}
+                      className="batch-item"
+                      style={{ cursor: 'pointer' }}
+                      onClick={() => setNfcResult(item)}
+                    >
+                      <div>
+                        <div className="mono" style={{ fontWeight: 600 }}>
+                          {item.uid}
+                        </div>
+                        <div style={{ fontSize: 12, color: '#64748b' }}>{item.typeSummary}</div>
+                      </div>
+                      <span className="badge badge-blue">{item.recordCount} rec</span>
+                    </div>
+                  ))}
+                </div>
+                <div className="btn-row" style={{ marginTop: 10 }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={saving}
+                    onClick={handleSaveAllContinuous}
+                  >
+                    <Save size={14} /> Lưu tất cả {continuousQueue.length} thẻ
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setContinuousQueue([])}
+                  >
+                    Xóa hàng đợi
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
-        ) : (
+        )}
+
+        {subMode === 'write' && (
           <div>
             <div className="field">
               <label htmlFor="nfc-format">Định dạng bản ghi cần ghi</label>
@@ -257,6 +422,7 @@ export const NfcToolTab: React.FC<NfcToolTabProps> = ({ onSaveNfc, saving }) => 
                 <option value="text">Văn bản thuần (Text)</option>
                 <option value="url">Đường dẫn liên kết (URL)</option>
                 <option value="json">Dữ liệu cấu hình (JSON)</option>
+                <option value="wifi">Cấu hình mạng Wi-Fi</option>
                 <option value="vcard">Danh thiếp liên hệ (vCard)</option>
               </select>
             </div>
@@ -269,7 +435,7 @@ export const NfcToolTab: React.FC<NfcToolTabProps> = ({ onSaveNfc, saving }) => 
                 rows={5}
                 value={writeContent}
                 onChange={(e) => setWriteContent(e.target.value)}
-                placeholder="Nhập văn bản, đường dẫn https://..., hoặc JSON cấu hình thẻ..."
+                placeholder="Nhập văn bản, đường dẫn https://..., JSON hoặc chuỗi Wi-Fi..."
               />
             </div>
 
@@ -290,6 +456,30 @@ export const NfcToolTab: React.FC<NfcToolTabProps> = ({ onSaveNfc, saving }) => 
                 Điền mẫu nhanh
               </button>
             </div>
+          </div>
+        )}
+
+        {subMode === 'inspect' && (
+          <div>
+            {!nfcResult ? (
+              <div className="empty-state">
+                <Binary size={34} style={{ opacity: 0.35, marginBottom: 8 }} />
+                <div>Hãy đọc 1 thẻ NFC (hoặc bấm mô phỏng) để xem cấu trúc từng bản ghi NDEF &amp; mã Hex.</div>
+              </div>
+            ) : (
+              <div className="record-list">
+                {nfcResult.records.map((rec, i) => (
+                  <div key={i} className="record-item">
+                    <div className="record-head">
+                      <strong>Bản ghi #{i + 1}: {rec.mediaType || rec.recordType}</strong>
+                      <span className="badge badge-slate">{rec.encoding || 'utf-8'}</span>
+                    </div>
+                    <div style={{ fontSize: 12, color: '#64748b', marginTop: 6 }}>Mã Hex:</div>
+                    <pre className="code-block mono">{rec.hexPreview || '(trống)'}</pre>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -339,12 +529,15 @@ export const NfcToolTab: React.FC<NfcToolTabProps> = ({ onSaveNfc, saving }) => 
             </div>
 
             <div className="field">
-              <label htmlFor="nfc-note">Ghi chú cho thẻ NFC (tùy chọn)</label>
+              <label htmlFor="nfc-note">
+                {requireNote ? 'Ghi chú / SĐT người gửi (bắt buộc)' : 'Ghi chú cho thẻ NFC (tùy chọn)'}
+              </label>
               <input
                 id="nfc-note"
                 type="text"
                 className="input"
                 maxLength={500}
+                required={requireNote}
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
                 placeholder="Ví dụ: Thẻ cửa tầng 3, thẻ tài sản thiết bị #12..."
@@ -356,16 +549,14 @@ export const NfcToolTab: React.FC<NfcToolTabProps> = ({ onSaveNfc, saving }) => 
                 type="button"
                 className="btn btn-primary"
                 disabled={saving}
-                onClick={async () => {
-                  const ok = await onSaveNfc(
-                    nfcResult,
-                    subMode === 'write' ? 'NFC_WRITE' : 'NFC_READ',
-                    note
-                  );
-                  if (ok) setNote('');
-                }}
+                onClick={handleSaveCurrent}
               >
-                <Save size={16} /> {saving ? 'Đang lưu...' : 'Lưu vào hồ sơ'}
+                {isRemoteMode ? <Send size={16} /> : <Save size={16} />}
+                {saving
+                  ? 'Đang xử lý...'
+                  : isRemoteMode
+                    ? 'Gửi dữ liệu NFC về máy chủ'
+                    : 'Lưu vào hồ sơ'}
               </button>
               <button
                 type="button"

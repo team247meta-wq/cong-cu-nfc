@@ -8,6 +8,7 @@ import {
   onSnapshot,
   query,
   serverTimestamp,
+  setDoc,
   updateDoc,
   where,
   type Unsubscribe,
@@ -23,6 +24,7 @@ import {
   QrCode,
   Send,
   ShieldCheck,
+  SlidersHorizontal,
 } from 'lucide-react';
 import {
   auth,
@@ -34,14 +36,23 @@ import {
   signInWithGoogle,
   signOutUser,
 } from './lib/firebase';
-import type { NfcScanResult, ParsedCccdData, RemoteSession, ScanRecord } from './types';
+import {
+  DEFAULT_PROCESSING_CONFIG,
+  type NfcScanResult,
+  type ParsedCccdData,
+  type ProcessingConfig,
+  type RemoteSession,
+  type ScanRecord,
+} from './types';
+import { applyNotePrefix, findDuplicateRecord } from './lib/processingPipeline';
 import { CccdScannerTab } from './components/CccdScannerTab';
 import { NfcToolTab } from './components/NfcToolTab';
 import { RemoteSessionTab } from './components/RemoteSessionTab';
 import { DashboardTab } from './components/DashboardTab';
+import { SettingsTab } from './components/SettingsTab';
 import { RemoteSubmitPage } from './components/RemoteSubmitPage';
 
-type MainTab = 'cccd' | 'nfc' | 'remote' | 'dashboard';
+type MainTab = 'cccd' | 'remote' | 'nfc' | 'dashboard' | 'settings';
 
 export default function App() {
   const remoteParams = useMemo(() => {
@@ -60,11 +71,13 @@ export default function App() {
 }
 
 function MainApp() {
-  const [activeTab, setActiveTab] = useState<MainTab>('cccd');
+  const [activeTab, setActiveTab] = useState<MainTab>('remote');
   const [user, setUser] = useState<User | null>(null);
   const [records, setRecords] = useState<ScanRecord[]>([]);
   const [sessions, setSessions] = useState<RemoteSession[]>([]);
+  const [config, setConfig] = useState<ProcessingConfig>(DEFAULT_PROCESSING_CONFIG);
   const [saving, setSaving] = useState(false);
+  const [savingConfig, setSavingConfig] = useState(false);
   const [toast, setToast] = useState<{
     type: 'success' | 'danger' | 'warning';
     text: string;
@@ -77,17 +90,21 @@ function MainApp() {
   useEffect(() => {
     let unsubRecords: Unsubscribe | null = null;
     let unsubSessions: Unsubscribe | null = null;
+    let unsubSettings: Unsubscribe | null = null;
 
     const unsubAuth = onAuthStateChanged(auth, (currentUser) => {
       setUser(currentUser);
       unsubRecords?.();
       unsubSessions?.();
+      unsubSettings?.();
       unsubRecords = null;
       unsubSessions = null;
+      unsubSettings = null;
 
       if (!currentUser) {
         setRecords([]);
         setSessions([]);
+        setConfig(DEFAULT_PROCESSING_CONFIG);
         return;
       }
 
@@ -136,12 +153,31 @@ function MainApp() {
           handleFirestoreError(err, OperationType.LIST, 'remoteSessions');
         }
       );
+
+      unsubSettings = onSnapshot(
+        doc(db, 'userSettings', currentUser.uid),
+        (snap) => {
+          if (snap.exists()) {
+            const d = snap.data() as Partial<ProcessingConfig>;
+            setConfig({
+              ...DEFAULT_PROCESSING_CONFIG,
+              ...d,
+            });
+          } else {
+            setConfig(DEFAULT_PROCESSING_CONFIG);
+          }
+        },
+        (err) => {
+          handleFirestoreError(err, OperationType.GET, `userSettings/${currentUser.uid}`);
+        }
+      );
     });
 
     return () => {
       unsubAuth();
       unsubRecords?.();
       unsubSessions?.();
+      unsubSettings?.();
     };
   }, []);
 
@@ -164,6 +200,15 @@ function MainApp() {
     const activeUser = await ensureSignedIn();
     if (!activeUser) return false;
 
+    const dup = findDuplicateRecord(records, { cccdNumber: data.cccdNumber });
+    if (dup && config.deduplicateMode === 'skip') {
+      setToast({
+        type: 'warning',
+        text: `Đã bỏ qua vì số CCCD ${data.cccdNumber} đã tồn tại trong hồ sơ (theo cấu hình chống trùng).`,
+      });
+      return false;
+    }
+
     setSaving(true);
     try {
       await addDoc(collection(db, 'scanRecords'), {
@@ -179,10 +224,16 @@ function MainApp() {
         expiryDate: data.expiryDate.slice(0, 32),
         nationality: data.nationality.slice(0, 64),
         rawContent: data.rawContent.slice(0, 4000),
-        note: note.trim().slice(0, 500),
+        note: applyNotePrefix(note, config).slice(0, 500),
         createdAt: serverTimestamp(),
       });
-      setToast({ type: 'success', text: 'Đã lưu hồ sơ CCCD vào danh sách của bạn.' });
+      setToast({
+        type: dup && config.deduplicateMode === 'warn' ? 'warning' : 'success',
+        text:
+          dup && config.deduplicateMode === 'warn'
+            ? `Đã lưu hồ sơ (cảnh báo: số CCCD ${data.cccdNumber} đã xuất hiện trước đó).`
+            : 'Đã lưu hồ sơ CCCD vào danh sách của bạn.',
+      });
       return true;
     } catch (err) {
       setToast({ type: 'danger', text: 'Không thể lưu hồ sơ CCCD. Vui lòng thử lại.' });
@@ -190,6 +241,18 @@ function MainApp() {
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSaveBatchCccd = async (items: ParsedCccdData[], note: string): Promise<number> => {
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) return 0;
+
+    let savedCount = 0;
+    for (const item of items) {
+      const ok = await handleSaveCccd(item, note);
+      if (ok) savedCount++;
+    }
+    return savedCount;
   };
 
   const handleSaveNfc = async (
@@ -200,6 +263,15 @@ function MainApp() {
     const activeUser = await ensureSignedIn();
     if (!activeUser) return false;
 
+    const dup = findDuplicateRecord(records, { nfcUid: result.uid });
+    if (dup && config.deduplicateMode === 'skip') {
+      setToast({
+        type: 'warning',
+        text: `Đã bỏ qua vì thẻ NFC UID ${result.uid} đã tồn tại trong hồ sơ.`,
+      });
+      return false;
+    }
+
     setSaving(true);
     try {
       await addDoc(collection(db, 'scanRecords'), {
@@ -209,16 +281,57 @@ function MainApp() {
         nfcType: result.typeSummary.slice(0, 64),
         nfcPayload: result.payloadSummary.slice(0, 3000),
         rawContent: result.rawContent.slice(0, 4000),
-        note: note.trim().slice(0, 500),
+        note: applyNotePrefix(note, config).slice(0, 500),
         createdAt: serverTimestamp(),
       });
-      setToast({ type: 'success', text: 'Đã lưu thông tin thẻ NFC vào hồ sơ.' });
+      setToast({
+        type: dup && config.deduplicateMode === 'warn' ? 'warning' : 'success',
+        text:
+          dup && config.deduplicateMode === 'warn'
+            ? `Đã lưu thẻ NFC (cảnh báo: UID ${result.uid} đã có trước đó).`
+            : 'Đã lưu thông tin thẻ NFC vào hồ sơ.',
+      });
       return true;
     } catch (err) {
       setToast({ type: 'danger', text: 'Không thể lưu dữ liệu NFC. Vui lòng thử lại.' });
       handleFirestoreError(err, OperationType.CREATE, 'scanRecords');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSaveConfig = async (next: ProcessingConfig): Promise<boolean> => {
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) return false;
+
+    setSavingConfig(true);
+    try {
+      const payload = {
+        ownerId: activeUser.uid,
+        qrDecodeProfile: next.qrDecodeProfile,
+        autoSaveOnScan: Boolean(next.autoSaveOnScan),
+        beepOnScan: Boolean(next.beepOnScan),
+        uppercaseName: Boolean(next.uppercaseName),
+        normalizeAddress: Boolean(next.normalizeAddress),
+        validateCccdStructure: Boolean(next.validateCccdStructure),
+        deduplicateMode: next.deduplicateMode,
+        nfcContinuousMode: Boolean(next.nfcContinuousMode),
+        defaultSessionMaxSub: Math.min(Math.max(Math.round(next.defaultSessionMaxSub), 1), 20),
+        defaultSessionHours: Math.min(Math.max(Math.round(next.defaultSessionHours), 1), 168),
+        defaultNotePrefix: next.defaultNotePrefix.trim().slice(0, 80),
+        exportDateFormat: next.exportDateFormat,
+        maskSensitiveOnExport: Boolean(next.maskSensitiveOnExport),
+        csvDelimiter: next.csvDelimiter,
+        updatedAt: serverTimestamp(),
+      };
+      await setDoc(doc(db, 'userSettings', activeUser.uid), payload);
+      setConfig(next);
+      return true;
+    } catch (err) {
+      setToast({ type: 'danger', text: 'Không thể lưu cấu hình xử lý.' });
+      handleFirestoreError(err, OperationType.WRITE, `userSettings/${activeUser.uid}`);
+    } finally {
+      setSavingConfig(false);
     }
   };
 
@@ -257,7 +370,7 @@ function MainApp() {
             </div>
             <div>
               <h1 className="brand-title">CCCD &amp; NFC Hub</h1>
-              <p className="brand-sub">Đọc CCCD (QR / Ảnh / MRZ), Thu thập từ xa &amp; Thẻ NFC</p>
+              <p className="brand-sub">Xử lý từ xa, Quét CCCD đa chế độ &amp; Thẻ NFC</p>
             </div>
           </div>
 
@@ -340,59 +453,86 @@ function MainApp() {
         <nav className="nav-tabs" aria-label="Điều hướng chính">
           <button
             type="button"
-            className={`nav-tab ${activeTab === 'cccd' ? 'active' : ''}`}
-            onClick={() => setActiveTab('cccd')}
-          >
-            <QrCode size={17} /> Quét CCCD
-          </button>
-          <button
-            type="button"
             className={`nav-tab ${activeTab === 'remote' ? 'active' : ''}`}
             onClick={() => setActiveTab('remote')}
           >
-            <Send size={17} /> Link từ xa
+            <Send size={16} /> Xử lý từ xa
             {sessions.length > 0 && <span className="tab-badge">{sessions.length}</span>}
+          </button>
+          <button
+            type="button"
+            className={`nav-tab ${activeTab === 'cccd' ? 'active' : ''}`}
+            onClick={() => setActiveTab('cccd')}
+          >
+            <QrCode size={16} /> Quét CCCD
           </button>
           <button
             type="button"
             className={`nav-tab ${activeTab === 'nfc' ? 'active' : ''}`}
             onClick={() => setActiveTab('nfc')}
           >
-            <Nfc size={17} /> Công cụ NFC
+            <Nfc size={16} /> Công cụ NFC
           </button>
           <button
             type="button"
             className={`nav-tab ${activeTab === 'dashboard' ? 'active' : ''}`}
             onClick={() => setActiveTab('dashboard')}
           >
-            <FolderOpen size={17} /> Hồ sơ đã lưu
+            <FolderOpen size={16} /> Hồ sơ
             {records.length > 0 && <span className="tab-badge">{records.length}</span>}
           </button>
+          <button
+            type="button"
+            className={`nav-tab ${activeTab === 'settings' ? 'active' : ''}`}
+            onClick={() => setActiveTab('settings')}
+          >
+            <SlidersHorizontal size={16} /> Cấu hình xử lý
+          </button>
         </nav>
-
-        {activeTab === 'cccd' && (
-          <CccdScannerTab onSaveRecord={handleSaveCccd} saving={saving} />
-        )}
 
         {activeTab === 'remote' && (
           <RemoteSessionTab
             user={user}
             sessions={sessions}
+            config={config}
             onRequireSignIn={ensureSignedIn}
           />
         )}
 
+        {activeTab === 'cccd' && (
+          <CccdScannerTab
+            onSaveRecord={handleSaveCccd}
+            onSaveBatch={handleSaveBatchCccd}
+            saving={saving}
+            config={config}
+          />
+        )}
+
         {activeTab === 'nfc' && (
-          <NfcToolTab onSaveNfc={handleSaveNfc} saving={saving} />
+          <NfcToolTab
+            onSaveNfc={handleSaveNfc}
+            saving={saving}
+            config={config}
+          />
         )}
 
         {activeTab === 'dashboard' && (
           <DashboardTab
             user={user}
             records={records}
+            config={config}
             onDeleteRecord={handleDeleteRecord}
             onUpdateNote={handleUpdateNote}
             onSignIn={ensureSignedIn}
+          />
+        )}
+
+        {activeTab === 'settings' && (
+          <SettingsTab
+            user={user}
+            config={config}
+            saving={savingConfig}
+            onSaveConfig={handleSaveConfig}
           />
         )}
       </main>
