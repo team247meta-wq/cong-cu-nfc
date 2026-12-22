@@ -1,0 +1,161 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - Collection scanRecords (ID: auto-generated)
+//   Fields:
+//     ownerId: string (required, immutable, 1..128 chars)
+//     sourceType: string (required, immutable, one of CCCD_QR, CCCD_MRZ, NFC_READ, NFC_WRITE, REMOTE_SESSION)
+//     cccdNumber: string (optional, immutable on update, <= 32 chars)
+//     oldIdNumber: string (optional, immutable on update, <= 32 chars)
+//     fullName: string (optional, immutable on update, <= 160 chars)
+//     dateOfBirth: string (optional, immutable on update, <= 32 chars)
+//     gender: string (optional, immutable on update, <= 32 chars)
+//     address: string (optional, immutable on update, <= 350 chars)
+//     issueDate: string (optional, immutable on update, <= 32 chars)
+//     expiryDate: string (optional, immutable on update, <= 32 chars)
+//     nationality: string (optional, immutable on update, <= 64 chars)
+//     nfcUid: string (optional, immutable on update, <= 128 chars)
+//     nfcType: string (optional, immutable on update, <= 64 chars)
+//     nfcPayload: string (optional, immutable on update, <= 3000 chars)
+//     rawContent: string (optional, immutable on update, <= 4000 chars)
+//     note: string (optional, mutable by owner, <= 500 chars)
+//     sessionLabel: string (optional, server-only on REMOTE_SESSION, immutable on update, <= 120 chars)
+//     createdAt: timestamp (required, immutable, == request.time on client create)
+//     updatedAt: timestamp (optional, == request.time on client update)
+// - Collection remoteSessions (ID: server-generated hex)
+//   Fields:
+//     ownerId: string (required)
+//     title: string (required, <= 120 chars)
+//     status: string (required, open | completed | closed)
+//     tokenHash: string (required, SHA-256 hex digest)
+//     submissionCount: int (required)
+//     maxSubmissions: int (required)
+//     createdAt: timestamp (required)
+//     expiresAt: timestamp (required)
+//
+// Access Matrix:
+// - scanRecords:
+//     get, list: authenticated owner only (resource.data.ownerId == request.auth.uid)
+//     create: authenticated owner only (request.resource.data.ownerId == request.auth.uid, client source types only)
+//     update: authenticated owner only -> mutable fields strictly limited to ['note', 'updatedAt']
+//     delete: authenticated owner only (resource.data.ownerId == request.auth.uid)
+// - remoteSessions:
+//     get, list: authenticated owner only (resource.data.ownerId == request.auth.uid)
+//     create, update, delete: server-only via Admin SDK (allow write: if false)
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isRecordOwner(data) {
+      return isAuthenticated() && data.ownerId == request.auth.uid;
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidScanRecord(data) {
+      return hasRequiredFields(data, ['ownerId', 'sourceType', 'createdAt'])
+        && hasOnlyAllowedFields(data, [
+          'ownerId',
+          'sourceType',
+          'cccdNumber',
+          'oldIdNumber',
+          'fullName',
+          'dateOfBirth',
+          'gender',
+          'address',
+          'issueDate',
+          'expiryDate',
+          'nationality',
+          'nfcUid',
+          'nfcType',
+          'nfcPayload',
+          'rawContent',
+          'note',
+          'sessionLabel',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId.size() > 0
+        && data.ownerId.size() <= 128
+        && data.sourceType is string
+        && data.sourceType in ['CCCD_QR', 'CCCD_MRZ', 'NFC_READ', 'NFC_WRITE', 'REMOTE_SESSION']
+        && data.createdAt is timestamp
+        && (!('updatedAt' in data) || data.updatedAt is timestamp)
+        && isOptionalString(data, 'cccdNumber', 32)
+        && isOptionalString(data, 'oldIdNumber', 32)
+        && isOptionalString(data, 'fullName', 160)
+        && isOptionalString(data, 'dateOfBirth', 32)
+        && isOptionalString(data, 'gender', 32)
+        && isOptionalString(data, 'address', 350)
+        && isOptionalString(data, 'issueDate', 32)
+        && isOptionalString(data, 'expiryDate', 32)
+        && isOptionalString(data, 'nationality', 64)
+        && isOptionalString(data, 'nfcUid', 128)
+        && isOptionalString(data, 'nfcType', 64)
+        && isOptionalString(data, 'nfcPayload', 3000)
+        && isOptionalString(data, 'rawContent', 4000)
+        && isOptionalString(data, 'note', 500)
+        && isOptionalString(data, 'sessionLabel', 120);
+    }
+
+    match /scanRecords/{recordId} {
+      allow get, list: if isRecordOwner(resource.data);
+
+      allow create: if isRecordOwner(request.resource.data)
+        && isValidScanRecord(request.resource.data)
+        && request.resource.data.sourceType in ['CCCD_QR', 'CCCD_MRZ', 'NFC_READ', 'NFC_WRITE']
+        && !('sessionLabel' in request.resource.data)
+        && !('updatedAt' in request.resource.data)
+        && request.resource.data.createdAt == request.time;
+
+      allow update: if isRecordOwner(resource.data)
+        && isValidScanRecord(request.resource.data)
+        && areImmutableFieldsUnchanged([
+          'ownerId',
+          'sourceType',
+          'cccdNumber',
+          'oldIdNumber',
+          'fullName',
+          'dateOfBirth',
+          'gender',
+          'address',
+          'issueDate',
+          'expiryDate',
+          'nationality',
+          'nfcUid',
+          'nfcType',
+          'nfcPayload',
+          'rawContent',
+          'sessionLabel',
+          'createdAt'
+        ])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['note', 'updatedAt'])
+        && request.resource.data.updatedAt == request.time;
+
+      allow delete: if isRecordOwner(resource.data);
+    }
+
+    match /remoteSessions/{sessionId} {
+      allow get, list: if isRecordOwner(resource.data);
+      allow write: if false;
+    }
+  }
+}

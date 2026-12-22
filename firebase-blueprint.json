@@ -1,0 +1,168 @@
+{
+  "entities": {
+    "ScanRecord": {
+      "title": "ScanRecord",
+      "description": "A saved CCCD (QR/MRZ/Remote) or NFC scan record owned by a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the record owner",
+          "maxLength": 128
+        },
+        "sourceType": {
+          "type": "string",
+          "description": "Origin of the scan record",
+          "pattern": "^(CCCD_QR|CCCD_MRZ|NFC_READ|NFC_WRITE|REMOTE_SESSION)$"
+        },
+        "cccdNumber": {
+          "type": "string",
+          "description": "12-digit citizen identity number",
+          "maxLength": 32
+        },
+        "oldIdNumber": {
+          "type": "string",
+          "description": "Legacy 9-digit CMND number",
+          "maxLength": 32
+        },
+        "fullName": {
+          "type": "string",
+          "description": "Full name extracted from CCCD",
+          "maxLength": 160
+        },
+        "dateOfBirth": {
+          "type": "string",
+          "description": "Formatted date of birth (DD/MM/YYYY)",
+          "maxLength": 32
+        },
+        "gender": {
+          "type": "string",
+          "description": "Gender value",
+          "maxLength": 32
+        },
+        "address": {
+          "type": "string",
+          "description": "Permanent residence address",
+          "maxLength": 350
+        },
+        "issueDate": {
+          "type": "string",
+          "description": "Card issue date",
+          "maxLength": 32
+        },
+        "expiryDate": {
+          "type": "string",
+          "description": "Card expiry date",
+          "maxLength": 32
+        },
+        "nationality": {
+          "type": "string",
+          "description": "Nationality code or label",
+          "maxLength": 64
+        },
+        "nfcUid": {
+          "type": "string",
+          "description": "NFC tag UID or serial number",
+          "maxLength": 128
+        },
+        "nfcType": {
+          "type": "string",
+          "description": "NFC record type summary",
+          "maxLength": 64
+        },
+        "nfcPayload": {
+          "type": "string",
+          "description": "Decoded NFC tag payload",
+          "maxLength": 3000
+        },
+        "rawContent": {
+          "type": "string",
+          "description": "Raw QR, MRZ, or NFC payload string",
+          "maxLength": 4000
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional user note attached to the record",
+          "maxLength": 500
+        },
+        "sessionLabel": {
+          "type": "string",
+          "description": "Remote collection session label if submitted remotely",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "Firestore server timestamp when created"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "Firestore server timestamp when updated"
+        }
+      },
+      "required": ["ownerId", "sourceType", "createdAt"]
+    },
+    "RemoteSession": {
+      "title": "RemoteSession",
+      "description": "Server-managed expiring session link enabling remote CCCD submission directly to the owner's scanRecords.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the session creator",
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "description": "Human-readable session label",
+          "maxLength": 120
+        },
+        "status": {
+          "type": "string",
+          "description": "Current session lifecycle state",
+          "pattern": "^(open|completed|closed)$"
+        },
+        "tokenHash": {
+          "type": "string",
+          "description": "SHA-256 hex digest of the remote submission secret token",
+          "maxLength": 128
+        },
+        "submissionCount": {
+          "type": "integer",
+          "description": "Number of completed remote submissions"
+        },
+        "maxSubmissions": {
+          "type": "integer",
+          "description": "Maximum allowed submissions for this session"
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "Firestore timestamp when session was created"
+        },
+        "expiresAt": {
+          "type": "string",
+          "description": "Firestore timestamp when session expires"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "status",
+        "tokenHash",
+        "submissionCount",
+        "maxSubmissions",
+        "createdAt",
+        "expiresAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/scanRecords/{recordId}": {
+      "schema": "ScanRecord",
+      "description": "Owner-scoped CCCD and NFC scan history records"
+    },
+    "/remoteSessions/{sessionId}": {
+      "schema": "RemoteSession",
+      "description": "Server-owned remote CCCD collection sessions readable only by the owner"
+    }
+  }
+}
